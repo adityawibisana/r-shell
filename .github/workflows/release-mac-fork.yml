@@ -1,0 +1,86 @@
+name: Release (macOS, fork)
+
+# This fork has no updater signing key or Homebrew token, so the upstream
+# Release workflow is limited to GOODBOY008/r-shell. Here a pushed v* tag
+# builds unsigned macOS bundles (Apple Silicon and Intel) and publishes them
+# to a GitHub release, without updater artifacts.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: release-mac-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate-tag:
+    if: github.repository != 'GOODBOY008/r-shell' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+      - name: Validate tag matches project version
+        run: node scripts/verify-release-tag.mjs "$GITHUB_REF_NAME"
+
+  build-macos:
+    needs: validate-tag
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+          key: macos-${{ matrix.target }}
+
+      - name: Install dependencies
+        run: |
+          brew install pkg-config
+          pnpm install
+
+      - name: Extract release notes from CHANGELOG
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk "/^## \\[${VERSION}\\]/{found=1; next} found && /^## /{exit} found{print}" CHANGELOG.md > /tmp/release-notes.md
+          if [ ! -s /tmp/release-notes.md ]; then
+            echo "See the assets to download this version and install." > /tmp/release-notes.md
+          fi
+          {
+            echo 'RELEASE_NOTES<<RELEASE_NOTES_EOF'
+            cat /tmp/release-notes.md
+            echo 'RELEASE_NOTES_EOF'
+          } >> "$GITHUB_ENV"
+
+      - name: Build and upload
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: '${{ github.ref_name }}'
+          releaseBody: ${{ env.RELEASE_NOTES }}
+          releaseDraft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          uploadUpdaterJson: false
+          # No signing key in this fork: skip the updater bundles.
+          args: --target ${{ matrix.target }} --bundles app,dmg --config {"bundle":{"createUpdaterArtifacts":false}}

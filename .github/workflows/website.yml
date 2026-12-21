@@ -34,7 +34,8 @@ jobs:
       - working-directory: website
         run: pnpm install --frozen-lockfile && pnpm test && pnpm build && python scripts/check-links.py
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Publishes the official site; forks have no Cloudflare/R2 credentials.
+    if: github.repository == 'GOODBOY008/r-shell' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: verify
     runs-on: ubuntu-latest
     environment: cloudflare-production
