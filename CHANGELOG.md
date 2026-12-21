@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.2] - 2026-12-21
+
+### 🔖 R-Shell 3.6.2 — Fork sync with upstream 3.6.1
+
+This fork release brings in everything from upstream R-Shell 3.1.4 through 3.6.1 (see their entries below) and keeps the fork's own features working on top of it.
+
+### Fork features carried forward 🎉
+
+- feat(connection): log in to servers that require an authenticator code. A saved secret now answers upstream's keyboard-interactive second factor automatically; without one, upstream's prompt dialog is shown
+- feat(tools): standalone TOTP authenticator
+- feat(files): app-wide file clipboard with cross-session copy/paste and local staging, alongside upstream's paste-into-folder rules for the same session
+- feat(files): sudo upload fallback when SFTP cannot create the target
+- feat(config): carry connection secrets, quick commands and authenticator accounts in exports, encrypted with a passphrase
+- feat(terminal): embedded Cascadia Mono font
+- fix(app): confirm before closing the main window with live sessions
+- fix(updates): the automatic update check is opt-in
+
+### Bug Fixes 🐛
+
+- fix(app): clean up the clipboard stage and run upstream's shutdown in the same exit handler
+
+**Full Changelog**: https://github.com/adityawibisana/r-shell/compare/007d4fb...v3.6.2
+
 ## [3.6.1] - 2026-12-19
 
 ### 🔖 R-Shell 3.6.1 — Directory Sync and Terminal Input
