@@ -21,7 +21,8 @@ jobs:
   # (vX.Y.Z-current.1) tags.
   validate-tag:
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/')
+    # Forks without the signing secrets use release-mac-fork.yml instead.
+    if: github.repository == 'GOODBOY008/r-shell' && startsWith(github.ref, 'refs/tags/')
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -39,6 +40,7 @@ jobs:
   # the tag happens here: this job picks the matrix entries matching the
   # tag and hands them to `release` as JSON.
   resolve-matrix:
+    if: github.repository == 'GOODBOY008/r-shell'
     runs-on: ubuntu-latest
     outputs:
       entries: ${{ steps.resolve.outputs.entries }}
