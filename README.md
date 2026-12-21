@@ -2,21 +2,18 @@
 
 <img src="src/assets/r-shell-logo.svg" alt="R-Shell logo" width="128" height="128">
 
-# R-Shell — Lightweight SSH Client for macOS, Windows & Linux
+# R-Shell
 
 [![GitHub license](https://img.shields.io/github/license/GOODBOY008/r-shell)](https://github.com/GOODBOY008/r-shell/blob/main/LICENSE)
 [![Test](https://github.com/GOODBOY008/r-shell/actions/workflows/test.yml/badge.svg)](https://github.com/GOODBOY008/r-shell/actions/workflows/test.yml)
-[![Release](https://github.com/GOODBOY008/r-shell/actions/workflows/release.yml/badge.svg)](https://github.com/GOODBOY008/r-shell/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/GOODBOY008/r-shell)](https://github.com/GOODBOY008/r-shell/releases/latest)
 [![GitHub stars](https://img.shields.io/github/stars/GOODBOY008/r-shell)](https://github.com/GOODBOY008/r-shell/stargazers)
-[![Tauri](https://img.shields.io/badge/Tauri-2.0-blue?logo=tauri)](https://tauri.app/)
-[![React](https://img.shields.io/badge/React-19-61dafb?logo=react)](https://react.dev/)
-[![Rust](https://img.shields.io/badge/Rust-Latest-orange?logo=rust)](https://www.rust-lang.org/)
 
-A modern SSH/SFTP/FTP/RDP/VNC client built with Rust and Tauri 2. **~98% less memory** than Java-based alternatives (~34 MB vs ~1.7 GB). Installer under 10 MB.
+**Split SSH terminals, edit remote files, and monitor multiple hosts in one desktop workspace.**
 
-**Low memory** · **Native speed** · **Multi-protocol** · **Remote desktop** · **Split terminals** · **SFTP file manager** · **GPU monitoring** · **Log viewer** · **Directory sync**
+R-Shell supports SSH, SFTP, FTP/FTPS, RDP, VNC, Telnet, raw TCP, and serial terminals on macOS, Windows, and Linux. It uses a Rust backend and the system webview through Tauri 2.
 
-[Features](#-features) · [Installation](#-installation) · [Screenshots](#-screenshots) · [Contributing](#-contributing)
+[Website](https://r-shell.pages.dev/) · [Docs](https://r-shell.pages.dev/docs/) · [Download](#-installation) · [Features](#-features) · [Screenshots](#-screenshots) · [Contributing](#-contributing)
 
 </div>
 
@@ -24,69 +21,69 @@ A modern SSH/SFTP/FTP/RDP/VNC client built with Rust and Tauri 2. **~98% less me
 
 ## 📸 Screenshots
 
-<div align="center">
-  <img src="screenshots/app-screenshot.png" alt="R-Shell Application Screenshot" width="100%">
-  <p><i>R-Shell — split terminals, SFTP file manager, and system monitor in a single window</i></p>
-</div>
+### SSH Workspace
 
----
+[![R-Shell showing deployment checks and color-coded gateway logs on edge-01, htop on edge-02, remote configuration files, and the system monitor](screenshots/ssh-workspace.png)](screenshots/ssh-workspace.png)
 
-## 🚀 Why R-Shell?
+*Inspect a canary deployment in split SSH terminals. The SFTP browser follows the shell into the remote configuration directory while the system monitor tracks the active host.*
 
-Most SSH clients (FinalShell, MobaXterm, Xshell) run on Java or Electron — burning memory even at idle. R-Shell uses Rust + Tauri 2 for native performance at a fraction of the cost.
+### Multi-Host Dashboard
 
-### Memory Comparison
+[![R-Shell's Edge fleet dashboard comparing request rates, P95 response times, and service readiness across two SSH hosts](screenshots/multi-host-dashboard.png)](screenshots/multi-host-dashboard.png)
 
-Measured on macOS (Apple Silicon, 16 GB RAM) using `footprint`:
-
-| App | Technology | Memory | Relative |
-|-----|-----------|--------|----------|
-| **R-Shell** | Rust + Tauri 2 | **~34 MB** | **1×** |
-| FinalShell | Java | **~1.7 GB** | **~50×** |
-
-### Installer Size
-
-| Platform | R-Shell | FinalShell | Savings |
-|----------|---------|-----------|----------|
-| **Windows** | **3.99 MB** | 64 MB | **16×** smaller |
-| **macOS** | **8.13 MB** | 102 MB | **12×** smaller |
-
-> No bundled JVM or Chromium — Tauri uses the OS native webview.
-
----
-
-## 🎯 About
-
-R-Shell combines an interactive terminal, dual-panel file manager, remote desktop viewer (RDP/VNC), real-time system/GPU monitoring, and log viewing in a single VS Code-like workspace. Built with Rust for native performance and minimal resource usage.
-
-- **Native Performance** — Tauri 2 + Rust backend, not Electron or Java
-- **Cross-Platform** — macOS, Windows, and Linux
-- **Multilingual UI** — English, Simplified Chinese and Polish, with more languages welcome
+*Compare traffic, latency, and readiness across the same two demo hosts, with the canary rollout checklist alongside the metrics.*
 
 ---
 
 ## ✨ Features
 
+### 📊 Multi-Host Dashboards
+
+- **Combine templates** — Choose from Linux host, Docker, storage, process, network, systemd, and NVIDIA GPU templates. Assign each group of cards to the hosts it should monitor.
+- **Collect over SSH** — Turn command output into charts, numbers, tables, or text. Dashboards reuse compatible SSH connections and keep collecting as you switch tabs.
+- **Arrange cards and runbooks** — Drag and resize cards, compare readings by host, and keep Markdown checklists alongside the metrics.
+
+Save an SSH connection, then open **Dashboards → Browse templates** to create a board. [Dashboard guide](docs/dashboards.md)
+
 ### 🔌 Multi-Protocol Connections
 
 | Protocol | Authentication | Description |
 |----------|---------------|-------------|
-| **SSH** | Password, Public Key | Full interactive PTY terminal |
+| **SSH** | Password, public key, SSH agent, keyboard-interactive | Full interactive PTY terminal |
 | **SFTP** | Password, Public Key | Standalone file transfer sessions |
 | **FTP** | Password, Anonymous | Plain FTP file transfers |
 | **FTPS** | Password, Anonymous | FTP over TLS |
 | **RDP** | Password | Remote Desktop Protocol |
-| **VNC** | Standard VNC password or None | RFB 3.3, 3.7, and 3.8 over TCP |
+| **VNC** | Standard VNC password, None, or a Mac account (ARD type 30) | RFB 3.3, 3.7, and 3.8 over TCP |
+| **Telnet** | Sign in at the terminal prompt | Plaintext TCP, port 23 by default, with Telnet option and window-size negotiation |
+| **Raw** | Handled by the remote application | Plaintext TCP to the specified host and port, with no protocol negotiation |
+| **Serial** | Local device permissions | Device path or COM port with a configurable baud rate |
+
+For a managed Mac, choose **VNC → macOS Screen Sharing** and enter the short name of an authorized Mac account. **Ask every time** prompts for the password when you connect. You can leave the Mac's legacy VNC password option off. [Connection and SSH tunnel setup](docs/macos-screen-sharing.md)
+
+**Telnet and Raw send everything you type in plaintext, including passwords.** Use these protocols only on trusted networks. R-Shell never sends saved SSH credentials to these terminals.
+
+For **Serial**, enter a device such as `/dev/ttyUSB0` on Linux, `/dev/cu.usbserial` on macOS, or `COM3` on Windows. Set the baud rate to match the device (default 9600). The port uses 8 data bits, no parity, 1 stop bit (8N1), and no flow control. Check that your account can access the device and that no other terminal has it open.
+
+Close a terminal tab to cancel a pending connection or release its socket or serial port. When a connection ends, the tab keeps its output and offers **Reconnect**.
 
 - **Connection Manager** — Tree-view sidebar with folders, favorites, tags, and drag-and-drop reordering
+- **[Web connections](docs/web-connections.md)** — Save management pages alongside your servers and open them in the system browser.
+- **OpenSSH import** — Preview hosts and jump chains from `~/.ssh/config` and save them as editable connections. [OpenSSH import guide](docs/openssh-import.md)
 - **SSH Tunnel (Jump Host)** — Route connections through a bastion or jump server
+- **TCP port forwarding** — Run local, remote, or SOCKS listeners and inspect traffic, uptime, and recent errors. [Port forwarding guide](docs/port-forwarding.md)
+- **SSH authentication and gateways** — [Choose a sign-in method and set up a menu gateway](docs/ssh-authentication.md)
 - **Connection Profiles** — Save, import/export (JSON), duplicate, and edit connections
+- **Copy SSH forwarding rules** — In the destination connection’s **Port Forwarding** tab, choose **Copy from…**, select a saved SSH connection and its rules, then choose **Copy rules**. Copies start manually. Review the destination and listener before enabling **Start on connect**.
 - **Session Restore** — Chrome-style lazy restore: reopens your workspace on launch, reconnects the tab you were on, and reconnects the rest as you open them
 - **Quick Connect** — Toolbar dropdown with recent connections
 - **Auto Reconnect** — Exponential backoff reconnection (up to 5 attempts)
 
-### 🖥️ RDP Display
+### 🖥️ RDP Display, Audio and Clipboard
 
+- **Remote desktop workspace** — Keep an RDP session in a tab or pop it out into a native window.
+- **[Audio playback](docs/rdp-audio.md)** — Turn on **Play remote audio on this device** in the RDP connection settings and reconnect. Use the speaker button in the tab to mute or unmute just that session. Playback defaults to off. The microphone stays off.
+- **[Clipboard sharing](docs/rdp-clipboard.md)** — Turn on **Share Clipboard** for a trusted RDP connection, then reconnect. Copy text and images in either direction, plus files and folders on macOS and Windows. Sharing defaults to off.
 - **Balanced Auto (default)** — Adapts to the window using logical pixels, capped at 1920×1080 while preserving the aspect ratio. Fullscreen uses the same limit and resizing waits for the window transition to settle.
 - **Fixed resolution** — Choose 720p, 1080p, or 1440p for a stable remote desktop. Fit to Window scales the image locally; fullscreen does not change the selected resolution.
 - **Retina (optional)** — Requests physical pixels with matching Windows text scaling (200% on a 2× display). Requires more bandwidth and processing, and depends on server support.
@@ -97,6 +94,8 @@ R-Shell combines an interactive terminal, dual-panel file manager, remote deskto
 - **Full terminal emulation** — xterm.js 6 with support for vim, htop, top, less, and all interactive programs
 - **WebSocket streaming** — Low-latency bidirectional I/O with bounded flow control
 - **WebGL renderer** — Hardware-accelerated rendering with automatic canvas fallback and recovery
+- **Terminal links** — Hold Cmd on macOS or Ctrl on Windows and Linux while clicking an HTTP(S) URL or OSC 8 web link to open it in your browser.
+- **Mouse and clipboard** — Enable copy on selection and right-click paste independently under **Settings → Terminal**. Shift+right-click opens the menu when right-click paste is on.
 - **Terminal search** — Regex and case-sensitive search with F3 navigation
 - **Context menu** — Copy, paste, select all, clear, save to file, reconnect
 - **IME / CJK input** — Full support for Chinese, Japanese, Korean input methods
@@ -111,26 +110,24 @@ R-Shell combines an interactive terminal, dual-panel file manager, remote deskto
 - **Drop zone overlay** — Drag tabs onto 5 drop zones (up/down/left/right/center)
 - **Keyboard shortcuts** — Remappable split, group-focus, and tab commands with [terminal alternatives that preserve shell input](docs/keyboard-shortcuts.md)
 
-### 📁 Dual-Panel File Manager (FileZilla-style)
+### 📁 Dual-Pane File Browser
 
-- **Local + Remote panels** — Side-by-side browsing with upload/download buttons
-- **Multi-protocol** — Works over SSH, SFTP, FTP, and FTPS
-- **File operations** — Create, rename, delete, copy files and directories
+![Local website build files selected for upload to the remote site, with two connections in the transfer queue](screenshots/file-transfer-workspace.png)
+
+- **FTP, FTPS and SFTP** — Browse local and remote directories side by side. Each pane shows where its selected files will go. In a [narrow workspace](screenshots/file-transfer-workspace-narrow.png), switch panes with the Local and Remote buttons or `F6`.
+- **Directory navigation** — Go back or forward independently in each pane, click a breadcrumb, or enter a full path with `Ctrl/Cmd+L`. Filter the current directory and sort files by name, size or modification time.
+- **File operations** — Select individual files with checkboxes or use Shift to select a range. Create folders, rename or delete items, and copy their paths.
 - **Built-in code editor** — Open files in reusable workspace tabs, switch without losing edits, and save/discard safely on close. Automatic syntax highlighting for scripts, JSON/YAML/TOML, Nginx and systemd configs, with searchable language selection, find/replace, go-to-line, undo/redo, and quick appearance settings
 - **Safer remote editing** — Clear save status, confirmation before reloading unsaved changes, and retained edits when saving or reloading fails
-- **File workflow** — Open with Enter or a double-click, see unsaved editor changes in the file list, and keep directory selections through refresh and reconnect. Upload/download controls show the selected count and destination; rename and delete use inline validation and confirmation
-- **Breadcrumb navigation** — Editable address bar with click-to-navigate
-- **Sort & filter** — By name, size, date, permissions, owner (ascending/descending)
-- **Multi-select** — Select multiple files for batch operations and batch delete
-- **Transfer queue** — Queued transfers with progress, speed, ETA, cancel, and retry
+- **Transfer queue** — New transfers update the status strip while you browse. Expand it to inspect progress, destinations or errors across all connections, filter to the current connection, cancel a transfer or retry it.
 - **Recursive directory transfer** — Upload/download entire directory trees
 
 ### 🔄 Directory Synchronization
 
 - **4-step sync wizard** — Configure → Compare → Review → Sync
-- **Sync directions** — Local-to-Remote or Remote-to-Local
+- **Sync directions** — Choose Local → Remote to upload or Remote → Local to download. The destination receives missing files and directories, including empty folders. Change any option to discard the preview and compare again.
 - **Comparison criteria** — Size, modified time, or both
-- **Diff preview** — Per-item checkboxes with upload/download/delete/skip actions
+- **Diff preview** — Check the files to transfer. Selecting a nested file includes its missing parent directories. Symlinks and file/folder conflicts require manual review. Only uploads offer remote deletion, and each deletion starts unchecked.
 - **Exclude patterns** — Skip `.git`, `node_modules`, `.DS_Store`, etc.
 
 ### 📊 System Monitoring
@@ -138,7 +135,7 @@ R-Shell combines an interactive terminal, dual-panel file manager, remote deskto
 - **CPU** — Real-time usage with color-coded thresholds
 - **Memory & Swap** — Total, used, free with percentage bars
 - **Disk** — Per-mount filesystem usage with progress bars
-- **Uptime & Load Average** — At a glance
+- **Uptime & Load Average** — Compare 1-, 5- and 15-minute averages. Each bar fills at the host’s logical CPU count, and the number above it shows the full reading.
 - **Process Manager** — List processes sorted by CPU/MEM, kill with confirmation
 - **Real-time charts** — CPU history and memory area charts (Recharts)
 
@@ -169,13 +166,17 @@ R-Shell combines an interactive terminal, dual-panel file manager, remote deskto
 
 ### 🎨 Appearance & Customization
 
+- **Languages** — English, Simplified Chinese, Polish, Brazilian Portuguese, and Arabic
 - **10 terminal color themes** — VS Code Dark, Monokai, Solarized Dark/Light, Dracula, One Dark, Nord, Gruvbox Dark, Tokyo Night, Matrix
 - **Dark / Light / Auto** — Application theme follows system preference
 - **8 font families** — Menlo, Cascadia Mono (embedded), JetBrains Mono, Fira Code, Source Code Pro, Consolas, Monaco, Courier New
+- **Custom fonts** — Upload a .ttf/.otf/.woff/.woff2 file (e.g. a Nerd Font for Powerlevel10k prompts) and use it in the terminal and editor
 - **Configurable** — Font size, line height, letter spacing, cursor style (block/underline/bar), scrollback (1K–100K lines)
 - **Background images** — Custom image with opacity, blur, and position controls
 - **Terminal transparency** — Configurable opacity
+- **[Shared credentials](docs/shared-credentials.md)** — Link many connections to one account, review its uses and rotate its saved password in one place.
 - **Config backup** — Export and import your full configuration
+- **Encrypted cloud sync** — Synchronize connections, preferences, snippets and monitor/dashboard definitions across macOS, Windows and Linux using WebDAV or S3-compatible storage, with conflict review and optional credential sync. [Setup and recovery](docs/cloud-sync.md)
 
 ### ⌨️ Keyboard Shortcuts
 
@@ -230,9 +231,9 @@ R-Shell ships on two release lines:
 | | **Stable** (recommended) | **Current** (evolution line) |
 |---|---|---|
 | Audience | Most users | Early adopters |
-| Versions | `2.9.x`, `3.1.x`… | `3.0.0-current.1`, `-current.2`… |
+| Versions | `3.1.x`, `3.2.x`… | `3.0.0-current.1`, `-current.2`… |
 | macOS | 10.13+, Apple Silicon & Intel | macOS 26+, Apple Silicon only |
-| Content | Bug fixes & security patches | All new features, promoted to stable every 4–6 weeks |
+| Content | Released features, bug fixes & security patches | All new features, promoted to stable every 4–6 weeks |
 | Where | [`releases/latest`](https://github.com/GOODBOY008/r-shell/releases/latest) (marked "Latest") | [Current-channel prereleases](https://github.com/GOODBOY008/r-shell/releases/tag/current) |
 
 ### 🍺 Homebrew (macOS — Recommended)
@@ -254,6 +255,8 @@ Homebrew-managed installs update exclusively through brew — the in-app updater
 
 ### 📥 Download Releases (stable)
 
+The [official downloads page](https://r-shell.pages.dev/download/) lists GitHub and Cloudflare R2 download links and a SHA-256 checksum for each installer.
+
 Download from the [Releases](https://github.com/GOODBOY008/r-shell/releases) page:
 
 | Platform | File |
@@ -261,9 +264,13 @@ Download from the [Releases](https://github.com/GOODBOY008/r-shell/releases) pag
 | macOS (Apple Silicon) | `r-shell_x.x.x_aarch64.dmg` |
 | macOS (Intel) | `r-shell_x.x.x_x64.dmg` |
 | Windows | `r-shell_x.x.x_x64-setup.exe` |
-| Linux | `r-shell_x.x.x_amd64.AppImage` / `.deb` |
+| Linux | `r-shell_x.x.x_amd64.AppImage` / `.deb` / `.rpm` |
 
 Direct downloads update themselves in-app on the stable channel.
+
+On Fedora, use `sudo dnf install` with the downloaded `.rpm` to install R-Shell with Fedora's WebKitGTK.
+
+The Linux AppImage includes software based in part on the work of the FreeType Team.
 
 On macOS 15 or later, choose **Allow** when macOS asks for Local Network access while connecting to a LAN server or local virtual machine. RDP retries the initial TCP connection for up to 30 seconds after a macOS **“No route to host”** error, so accepting the prompt can continue the same connection. A waiting notice offers **Cancel**; closing the tab also cancels the pending connection. Password and certificate failures are not retried by this permission recovery.
 
@@ -286,7 +293,7 @@ The evolution line carries all new features and requires **macOS 26 or later on 
 
 ### Backend
 - **Tauri 2** — Native desktop framework using the OS webview (no bundled Chromium)
-- **Rust** — Zero-cost abstractions, no GC, no JVM — ~34 MB vs ~1.7 GB
+- **Rust** — SSH, file transfer, remote desktop, and monitoring
 - **russh / russh-sftp** — Pure Rust SSH & SFTP implementation
 - **suppaftp** — FTP/FTPS client
 - **tokio** — Async runtime with minimal overhead
@@ -300,7 +307,7 @@ The evolution line carries all new features and requires **macOS 26 or later on 
 - **xterm.js 6** — Terminal emulation with WebGL, search, web-links, fit, and overlay addons
 - **CodeMirror 6** — Embedded code editor with syntax highlighting
 - **Recharts** — Data visualization for monitoring
-- **i18next** — Internationalization (English, Simplified Chinese, Polish)
+- **i18next** — Internationalization (English, Simplified Chinese, Polish, Brazilian Portuguese, Arabic)
 - **Lucide Icons** — Icon set
 
 ---
@@ -338,8 +345,8 @@ MIT — see [LICENSE](LICENSE).
 
 ## 💬 Community
 
-- [Issues](https://github.com/GOODBOY008/r-shell/issues)
-- [Discussions](https://github.com/GOODBOY008/r-shell/discussions)
+- [Issues](https://github.com/GOODBOY008/r-shell/issues) — Search existing reports, then [report a bug or request a feature](https://github.com/GOODBOY008/r-shell/issues/new/choose).
+- [Discussions](https://github.com/GOODBOY008/r-shell/discussions) — Ask for help in [Q&A](https://github.com/GOODBOY008/r-shell/discussions/categories/q-a) or talk through a proposal in [Ideas](https://github.com/GOODBOY008/r-shell/discussions/categories/ideas).
 - [Pull Requests](https://github.com/GOODBOY008/r-shell/pulls)
 
 ## 🙏 Acknowledgments

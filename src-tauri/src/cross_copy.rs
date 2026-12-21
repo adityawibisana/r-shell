@@ -247,7 +247,10 @@ mod tests {
 
     #[test]
     fn split_remote_handles_root_and_trailing_slash() {
-        assert_eq!(split_remote("/etc/ssl/certs/").unwrap(), ("/etc/ssl", "certs"));
+        assert_eq!(
+            split_remote("/etc/ssl/certs/").unwrap(),
+            ("/etc/ssl", "certs")
+        );
         assert_eq!(split_remote("/srv").unwrap(), ("/", "srv"));
         assert!(split_remote("/").is_err());
         assert!(split_remote("relative").is_err());

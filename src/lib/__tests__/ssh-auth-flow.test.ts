@@ -38,6 +38,17 @@ describe('SSH unlock attempt lifecycle', () => {
     invoke.mockReset();
   });
   afterEach(() => removers.splice(0).forEach((remove) => remove()));
+  it('opts into native prompts only for a foreground SSH attempt', async () => {
+    invoke.mockResolvedValueOnce({ success: false, needs_input: true });
+    const background = await connectWithDecisions('ssh_connect', request(), { interactive: false });
+    expect(background.needs_input).toBe(true);
+    expect(invoke.mock.calls[0][1].request.allow_interaction).toBe(false);
+    invoke.mockResolvedValueOnce({ success: false, cancelled: true });
+    const foreground = await connectWithDecisions('ssh_connect', request());
+    expect(foreground.cancelled).toBe(true);
+    expect(invoke.mock.calls[1][1].request.allow_interaction).toBe(true);
+    expect(invoke).toHaveBeenCalledTimes(2);
+  });
   it('retries wrong passphrases without persisting them', async () => {
     const seen: { attempt_id: string; auth_responses: { passphrase?: string }[] }[] = [];
     invoke.mockImplementation(async (_command, { request: req }) => {
@@ -87,6 +98,25 @@ describe('SSH unlock attempt lifecycle', () => {
         passphrase: 'valid', remember: true,
       }],
     });
+  });
+  it('binds a managed unlock reply to the issuing attempt and identity', async () => {
+    const id = 'SHA256:example';
+    const seen: Array<ReturnType<typeof request>> = [];
+    invoke.mockImplementation(async (_cmd, { request: req }) => {
+      seen.push(structuredClone(req));
+      if (seen.length > 1) return { success: true };
+      return { success: false, auth_required: { attempt_id: req.attempt_id, endpoint: 'jump', key_path: id, key_digest: id, managed_key_id: id, reason: 'encrypted_key' } };
+    });
+    onUnlock(prompt => prompt.resolve({ passphrase: 'fixture' }));
+    await connectWithDecisions('ssh_connect', request());
+    expect(seen[1].auth_responses).toEqual([{
+      attempt_id: seen[0].attempt_id, endpoint: 'jump', key_path: id, key_digest: id, managed_key_id: id, passphrase: 'fixture',
+    }]);
+  });
+  it('reports a missing managed key from rejected native setup without retrying', async () => {
+    invoke.mockRejectedValue('MANAGED_KEY_MISSING: SHA256:example');
+    expect(await connectWithDecisions('sftp_connect', request())).toMatchObject({ success: false, missing_managed_key_id: 'SHA256:example' });
+    expect(invoke).toHaveBeenCalledTimes(1);
   });
   it('sends skip only for the requested endpoint and key', async () => {
     const seen: unknown[] = [];

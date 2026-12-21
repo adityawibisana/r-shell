@@ -11,12 +11,14 @@ fn sftp_config(config: &SshConfig) -> SftpConfig {
         auth_method: config.auth_method.clone(),
         tunnel: config.tunnel.clone(),
         options: Some(JumpConnectionOptions {
+            require_known_host_key: false,
             connect_timeout: Some(config.connect_timeout),
             compression: config.compression,
             keepalive_interval: config.keepalive_interval,
             keepalive_max: config.keepalive_max,
         }),
         host_key_policy: config.host_key_policy.clone(),
+        require_known_host_key: config.require_known_host_key,
         connect_timeout: config.connect_timeout,
         totp_secret: config.totp_secret.clone(),
     }
@@ -57,9 +59,11 @@ async fn bitwarden_desktop_live_agent() {
         tunnel: None,
         proxy: None,
         host_key_policy: HostKeyPolicy::Off,
+        require_known_host_key: false,
         connect_timeout: 10,
         totp_secret: None,
         x11: None,
+        terminal_only: false,
     };
     let started = std::time::Instant::now();
     eprintln!("Bitwarden live E2E: {scenario}; waiting for desktop approval");
@@ -105,9 +109,7 @@ async fn bitwarden_desktop_live_agent() {
         let mut client = SshClient::new();
         let result = client.connect(&cfg).await;
         if scenario == "reject" {
-            let error = result
-                .err()
-                .expect("denying Bitwarden approval must refuse login");
+            let error = result.expect_err("denying Bitwarden approval must refuse login");
             assert!(
                 error
                     .to_string()

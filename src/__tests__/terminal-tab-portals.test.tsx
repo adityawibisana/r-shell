@@ -2,6 +2,8 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import type { TerminalGroupState } from '../lib/terminal-group-types';
+import type { DesktopScalingMode } from '../lib/desktop-utils';
+import { ConnectionStorageManager } from '../lib/connection-storage';
 import { APP_SETTINGS_CHANGED_EVENT } from '../lib/keyboard-shortcuts';
 import {
   TerminalTabPortalHost,
@@ -35,14 +37,14 @@ vi.mock('../components/pty-terminal', async () => {
   const ReactModule = await import('react');
 
   return {
-    PtyTerminal: ({ connectionId, appearanceKey }: { connectionId: string; appearanceKey?: number }) => {
+    PtyTerminal: ({ connectionId, appearanceKey, protocol }: { connectionId: string; appearanceKey?: number; protocol?: string }) => {
       ReactModule.useEffect(() => {
         lifecycle.mounted(connectionId);
         return () => lifecycle.unmounted(connectionId);
       }, [connectionId]);
       lifecycle.ptyProps(connectionId, appearanceKey);
 
-      return <div data-testid={`pty-${connectionId}`} />;
+      return <div data-testid={`pty-${connectionId}`} data-protocol={protocol} />;
     },
   };
 });
@@ -160,6 +162,16 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.fileBrowserProps).toHaveBeenCalledWith(expect.objectContaining({ connectionId: tabB.id, isActive: true }));
   });
 
+  it('marks unattended desktop retries so they cannot open a Mac password prompt', () => {
+    mockState.groups['1'].tabs[0] = { ...tabA, tabType: 'desktop', protocol: 'VNC' };
+    render(<PortalHosts split={false} />);
+    const { onReconnect } = lifecycle.desktopProps.mock.calls[0][0];
+    onReconnect(true);
+    expect(lifecycle.reconnect).toHaveBeenLastCalledWith(tabA.id, true);
+    onReconnect();
+    expect(lifecycle.reconnect).toHaveBeenLastCalledWith(tabA.id, undefined);
+  });
+
   it.each([undefined, 'saved-rdp'])('passes the saved RDP resolution using the original connection id: %s', (originalConnectionId) => {
     localStorage.setItem('r-shell-connections', JSON.stringify([
       { id: originalConnectionId || tabA.id, rdpResolution: '1920x1080' },
@@ -182,6 +194,60 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.desktopProps).toHaveBeenCalledWith(expect.objectContaining({
       connectionId: tabA.id, rdpResolution,
     }));
+  });
+
+  it('remembers scaling for the saved RDP profile shared by its session tabs', () => {
+    const profile = { name: 'Windows', host: 'rdp.example.test', port: 3389, username: 'user', protocol: 'RDP' };
+    ConnectionStorageManager.saveConnectionWithId('saved-rdp', profile);
+    ConnectionStorageManager.saveConnectionWithId('other-rdp', { ...profile, rdpScalingMode: 'fit' });
+    mockState.groups['1'].tabs = [
+      { ...tabA, tabType: 'desktop', protocol: 'RDP', originalConnectionId: 'saved-rdp' },
+      { ...tabB, tabType: 'desktop', protocol: 'RDP', originalConnectionId: 'other-rdp' },
+    ];
+    const viewer = (id: string) => lifecycle.desktopProps.mock.calls
+      .findLast(([props]) => props.connectionId === id)?.[0] as {
+        rdpScalingMode: DesktopScalingMode;
+        onScalingChange: (mode: DesktopScalingMode) => void;
+      };
+    const view = render(<PortalHosts split={false} />);
+    expect(viewer(tabA.id).rdpScalingMode).toBe('fit');
+    viewer(tabA.id).onScalingChange('native');
+    viewer(tabB.id).onScalingChange('native');
+    expect(ConnectionStorageManager.getConnection('saved-rdp')?.rdpLastScalingMode).toBe('native');
+    expect(ConnectionStorageManager.getConnection('other-rdp')?.rdpLastScalingMode).toBeUndefined();
+
+    view.unmount();
+    render(<PortalHosts split={false} />);
+    expect(viewer(tabA.id).rdpScalingMode).toBe('native');
+    expect(viewer(tabB.id).rdpScalingMode).toBe('fit');
+    expect(ConnectionStorageManager.getConnection(tabA.id)).toBeUndefined();
+  });
+
+  it('waits for a native stream before mounting its terminal with the selected protocol', () => {
+    mockState.groups['1'].tabs[0] = { ...tabA, protocol: 'Telnet', connectionStatus: 'pending' };
+    const view = render(<PortalHosts split={false} />);
+    expect(screen.getByText('Opening connection…')).toBeTruthy();
+    expect(lifecycle.mounted).not.toHaveBeenCalledWith(tabA.id);
+    mockState.groups['1'].tabs[0] = { ...tabA, protocol: 'Telnet', connectionStatus: 'connecting' };
+    mockState = { ...mockState, groups: { ...mockState.groups } };
+    view.rerender(<PortalHosts split={false} />);
+    expect(screen.getByTestId('pty-tab-a').dataset.protocol).toBe('Telnet');
+  });
+
+  it('starts a pending local tab only when visible and keeps it mounted after switching away', () => {
+    mockState.groups['1'].tabs = [
+      tabA,
+      { ...tabB, tabType: 'local-terminal', connectionStatus: 'pending' },
+    ];
+    const view = render(<PortalHosts split={false} />);
+    expect(lifecycle.mounted).not.toHaveBeenCalledWith(tabB.id);
+    mockState = { ...mockState, groups: { '1': { ...mockState.groups['1'], activeTabId: tabB.id } } };
+    view.rerender(<PortalHosts split={false} />);
+    expect(lifecycle.mounted).toHaveBeenCalledWith(tabB.id);
+
+    mockState = { ...mockState, groups: { '1': { ...mockState.groups['1'], activeTabId: tabA.id } } };
+    view.rerender(<PortalHosts split={false} />);
+    expect(lifecycle.unmounted).not.toHaveBeenCalledWith(tabB.id);
   });
 
   it('keeps live terminal components mounted when a tab moves to a new group', () => {
@@ -239,12 +305,12 @@ describe('TerminalTabPortalProvider', () => {
     expect(lifecycle.reconnect).toHaveBeenCalledWith(tabA.id);
   });
 
-  it('bumps the terminals\' appearanceKey when settings change, without remounting', () => {
+  it('bumps the terminals\' appearanceKey when settings change, without remounting', async () => {
     render(<PortalHosts split={false} />);
     expect(lifecycle.ptyProps).toHaveBeenCalledWith(tabA.id, 0);
     const mountsBefore = lifecycle.mounted.mock.calls.length;
 
-    act(() => {
+    await act(async () => {
       window.dispatchEvent(new Event(APP_SETTINGS_CHANGED_EVENT));
     });
 

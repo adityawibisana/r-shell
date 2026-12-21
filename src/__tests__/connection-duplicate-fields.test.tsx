@@ -78,6 +78,20 @@ describe('ConnectionManager duplicate', () => {
     cleanup();
   });
 
+  it('gives copied rules fresh IDs and requires opt-in for the new connection', () => {
+    const rule = {
+      ruleId: 'proxy', name: 'Proxy', kind: 'dynamic' as const, bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true,
+    };
+    ConnectionStorageManager.updateConnection(FULL_CONNECTION.id, { forwardRules: [rule] });
+    render(<ConnectionManager onConnectionSelect={vi.fn()} selectedConnectionId={null} activeConnections={new Set()} />);
+    fireEvent.contextMenu(screen.getByText('Full Server'));
+    fireEvent.click(screen.getByText('Duplicate Connection'));
+    const copy = ConnectionStorageManager.getConnections().find(c => c.name === 'Full Server (Copy)');
+    expect(copy?.forwardRules).toEqual([{ ...rule, ruleId: expect.any(String), startOnConnect: false }]);
+    expect(copy?.forwardRules?.[0].ruleId).not.toBe(rule.ruleId);
+    expect(ConnectionStorageManager.getConnection(FULL_CONNECTION.id)?.forwardRules).toEqual([rule]);
+  });
+
   it('keeps all advanced fields when duplicating a connection', () => {
     render(
       <ConnectionManager
@@ -117,7 +131,7 @@ describe('ConnectionManager duplicate', () => {
     expect(copy!.sshConfigSource).toBeUndefined();
   });
 
-  it('preserves port 0 (Raw/Serial) instead of falling back to 22', () => {
+  it('shows a legacy Raw connection and keeps port 0 when duplicating it', () => {
     const rawConnection: ConnectionData = {
       ...FULL_CONNECTION,
       id: 'conn-raw',
@@ -134,16 +148,40 @@ describe('ConnectionManager duplicate', () => {
     render(
       <ConnectionManager
         onConnectionSelect={vi.fn()}
-        selectedConnectionId={null}
+        selectedConnectionId={rawConnection.id}
         activeConnections={new Set()}
       />,
     );
 
-    fireEvent.contextMenu(screen.getByText('Raw Device'));
+    expect(screen.getByText('Protocol').nextElementSibling?.textContent).toBe('Raw');
+    expect(screen.getByText('0')).toBeTruthy();
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'Raw Device' }));
     fireEvent.click(screen.getByText('Duplicate Connection'));
 
     const copy = ConnectionStorageManager.getConnections().find((c) => c.name === 'Raw Device (Copy)');
     expect(copy).toBeTruthy();
     expect(copy!.port).toBe(0);
+  });
+
+  it.each([
+    { host: '', serialDevice: '/dev/ttyUSB0', baudRate: 115200 },
+    { host: 'COM4', serialDevice: undefined, baudRate: undefined },
+  ])('shows the serial endpoint and preserves it on duplication ($serialDevice, $host)', (endpoint) => {
+    const serial = { ...FULL_CONNECTION, ...endpoint, name: 'Console', protocol: 'Serial', port: 0 };
+    localStorage.setItem('r-shell-connections', JSON.stringify([serial]));
+    render(<ConnectionManager onConnectionSelect={vi.fn()} selectedConnectionId={serial.id} activeConnections={new Set()} />);
+
+    expect(screen.getByText('Serial device').nextElementSibling?.textContent).toBe(endpoint.serialDevice ?? endpoint.host);
+    expect(screen.getByText('Baud rate').nextElementSibling?.textContent).toBe(String(endpoint.baudRate ?? 9600));
+    expect(screen.queryByText('Host')).toBeNull();
+    expect(screen.queryByText('Username')).toBeNull();
+    expect(screen.queryByText('Port')).toBeNull();
+
+    fireEvent.contextMenu(screen.getByRole('button', { name: serial.name }));
+    fireEvent.click(screen.getByText('Duplicate Connection'));
+    const copy = ConnectionStorageManager.getConnections().find(c => c.name === 'Console (Copy)');
+    expect(copy).toMatchObject({ protocol: 'Serial', host: endpoint.host, port: 0 });
+    expect(copy?.serialDevice).toBe(endpoint.serialDevice);
+    expect(copy?.baudRate).toBe(endpoint.baudRate);
   });
 });

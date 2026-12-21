@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { invoke, isTauri } from '@tauri-apps/api/core';
@@ -11,6 +11,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from './ui/dialog';
+import { currentPlatformIsMac } from '@/lib/keyboard-shortcut-model';
 import { Button } from './ui/button';
 import { Separator } from './ui/separator';
 import { 
@@ -26,7 +27,7 @@ import {
   DropdownMenuLabel
 } from './ui/dropdown-menu';
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from './ui/tooltip';
-import { ConnectionStorageManager, type ConnectionData } from '@/lib/connection-storage';
+import { useRecentConnections, type RecentConnection } from '@/lib/use-recent-connections';
 import { formatKeyboardShortcut, focusedFindCommand, terminalShortcutBinding } from '@/lib/keyboard-shortcuts';
 import { useShortcutBindings, type ShortcutCommandId } from '@/lib/shortcut-registry';
 import type { UpdateAnnouncement } from './update-checker';
@@ -46,6 +47,7 @@ import {
   Scissors,
   ArrowRight,
   ArrowLeft,
+  Globe,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
@@ -87,9 +89,10 @@ interface MenuBarProps {
   findCommand?: ShortcutCommandId;
   onNextTab?: () => void;
   onPreviousTab?: () => void;
-  onRecentConnectionSelect?: (connection: ConnectionData) => void;
+  onRecentConnectionSelect?: (connection: RecentConnection) => void;
   hasActiveConnection?: boolean;
   hasActiveTerminal?: boolean;
+  hasActiveLocalShell?: boolean;
   canPaste?: boolean;
   // Layout controls (VS Code-style, right-aligned)
   onToggleLeftSidebar?: () => void;
@@ -134,6 +137,7 @@ export function MenuBar({
   onRecentConnectionSelect,
   hasActiveConnection = false,
   hasActiveTerminal,
+  hasActiveLocalShell = false,
   canPaste = true,
   onToggleLeftSidebar,
   onToggleRightSidebar,
@@ -146,7 +150,7 @@ export function MenuBar({
   zenMode,
 }: MenuBarProps) {
   const { t } = useTranslation();
-  const isMac = navigator.platform.toUpperCase().indexOf('MAC') >= 0;
+  const isMac = useMemo(() => currentPlatformIsMac(), []);
   const formatShortcut = (shortcut: string) => formatKeyboardShortcut(shortcut, isMac);
   // Menu shortcut hints follow the customizable bindings (shortcut registry)
   // so they can never drift from what the engine registers.
@@ -155,26 +159,7 @@ export function MenuBar({
   const [menuFindCommand, setMenuFindCommand] = useState(findCommand);
   const terminalActionsAvailable = hasActiveTerminal ?? hasActiveConnection;
 
-  // Load recent connections
-  const [recentConnections, setRecentConnections] = useState<ConnectionData[]>([]);
-
-  useEffect(() => {
-    // Load recent connections on mount and whenever the component updates
-    const loadRecentConnections = () => {
-      const connections = ConnectionStorageManager.getRecentConnections(5); // Get top 5 recent connections
-      setRecentConnections(connections);
-    };
-
-    loadRecentConnections();
-
-    // Listen for storage changes to update recent connections
-    const handleStorageChange = () => {
-      loadRecentConnections();
-    };
-
-    window.addEventListener('storage', handleStorageChange);
-    return () => window.removeEventListener('storage', handleStorageChange);
-  }, []);
+  const recentConnections = useRecentConnections(5);
 
   const handleDragRegionDoubleClick = useCallback(() => {
     // On non-macOS, data-tauri-drag-region doesn't zoom on double-click, so we do it manually
@@ -236,8 +221,11 @@ export function MenuBar({
                     onClick={() => onRecentConnectionSelect?.(connection)}
                   >
                     <span className="flex items-center gap-2">
+                      {connection.protocol === 'WEB' && <Globe className="size-4" aria-hidden="true" />}
                       <span className="font-medium">{connection.name}</span>
-                      <span className="text-xs text-muted-foreground">({connection.username}@{connection.host})</span>
+                      <span className="text-xs text-muted-foreground" dir="ltr">
+                        ({connection.protocol === 'WEB' ? connection.webOrigin : connection.username ? `${connection.username}@${connection.host}` : connection.host})
+                      </span>
                     </span>
                   </DropdownMenuItem>
                 ))
@@ -446,7 +434,7 @@ export function MenuBar({
           <DropdownMenuSeparator />
           <DropdownMenuItem onClick={onReconnect} disabled={!hasActiveConnection || hasActiveEditor || !onReconnect}>
             <RefreshCw className="mr-2 h-4 w-4" />
-            {t('menuBar.reconnect')}
+            {hasActiveLocalShell ? t('localShell.restart') : t('menuBar.reconnect')}
             <DropdownMenuShortcut>{formatShortcut(shortcutBindings.reconnect)}</DropdownMenuShortcut>
           </DropdownMenuItem>
         </DropdownMenuContent>

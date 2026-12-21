@@ -27,6 +27,8 @@ pub struct SftpConfig {
     /// names the one hop it applies to).
     #[serde(default)]
     pub host_key_policy: HostKeyPolicy,
+    #[serde(default)]
+    pub require_known_host_key: bool,
     /// TCP/SSH handshake timeout in seconds — from the Settings "Connection
     /// Timeout" slider. `None` keeps the backend default (10 s).
     #[serde(default = "default_sftp_connect_timeout")]
@@ -161,6 +163,7 @@ async fn authenticate_sftp_session_inner(
         &config.auth_method,
         config.totp_secret.as_deref(),
         auth_timeout_for(config.connect_timeout),
+        None,
     )
     .await
 }
@@ -172,12 +175,14 @@ fn sftp_transport_config(config: &SftpConfig, window_size: u32) -> client::Confi
         port: config.port,
         username: config.username.clone(),
         auth_method: config.auth_method.clone(),
+        terminal_only: false,
         tunnel: config.tunnel.clone(),
         proxy: None,
         compression: options.compression,
         keepalive_interval: options.keepalive_interval,
         keepalive_max: options.keepalive_max,
         host_key_policy: config.host_key_policy.clone(),
+        require_known_host_key: config.require_known_host_key,
         connect_timeout: config.connect_timeout,
         totp_secret: config.totp_secret.clone(),
         x11: None,
@@ -186,6 +191,9 @@ fn sftp_transport_config(config: &SftpConfig, window_size: u32) -> client::Confi
     transport
 }
 
+// `new` and the transfer helpers are covered by the unit tests; the
+// connection-manager path only calls `connect`, so keep the surface quiet.
+#[cfg_attr(not(test), allow(dead_code))]
 impl StandaloneSftpClient {
     pub fn new() -> Self {
         Self {
@@ -202,15 +210,17 @@ impl StandaloneSftpClient {
         // out instantly.
         let connection_timeout = Duration::from_secs(config.connect_timeout.max(1));
 
-        let mut ssh_session = crate::ssh::dial_ssh(
+        let (mut ssh_session, _) = crate::ssh::dial_ssh(
             ssh_config,
             &config.host,
             config.port,
             config.host_key_policy.clone(),
+            config.require_known_host_key,
             config.tunnel.as_ref(),
             None,
             crate::ssh::fresh_x11_registry(),
             connection_timeout,
+            None,
         )
         .await?;
 
@@ -300,15 +310,17 @@ impl StandaloneSftpClient {
         let dials = (0..count).map(|_| {
             let ssh_config = sftp_transport_config(config, window_size);
             async move {
-                let mut session = crate::ssh::dial_ssh(
+                let (mut session, _) = crate::ssh::dial_ssh(
                     ssh_config,
                     &config.host,
                     config.port,
                     config.host_key_policy.clone(),
+                    config.require_known_host_key,
                     config.tunnel.as_ref(),
                     None,
                     crate::ssh::fresh_x11_registry(),
                     timeout,
+                    None,
                 )
                 .await?;
                 authenticate_sftp_session(&mut session, config).await?;

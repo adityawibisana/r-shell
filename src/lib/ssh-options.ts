@@ -1,5 +1,8 @@
+import { clearInteractiveCredentials, type CredentialLinks } from './credential-links';
+
 /** Options shared by saved connections, the editor and SSH/SFTP requests. */
 export interface SshIdentityOptions {
+  managedKeyId?: string;
   identityFiles?: string[];
   identityAgent?: string;
   identitiesOnly?: boolean;
@@ -7,13 +10,15 @@ export interface SshIdentityOptions {
 }
 
 export interface SshJumpHost extends SshIdentityOptions {
+  credentialId?: string;
   host: string;
   port: number;
   username: string;
-  authMethod: 'auto' | 'password' | 'publickey';
+  authMethod: 'auto' | 'password' | 'publickey' | 'keyboard-interactive';
   password?: string;
   privateKeyPath?: string;
   passphrase?: string;
+  requireKnownHostKey?: boolean;
   compression?: boolean;
   keepAlive?: boolean;
   keepAliveInterval?: number;
@@ -30,7 +35,12 @@ export interface SshConfigSource {
   snapshot: OpenSshSnapshot;
 }
 
-export interface SshExtendedOptions extends SshIdentityOptions {
+export interface SshExtendedOptions extends SshIdentityOptions, CredentialLinks {
+  /** Open a fresh login for each tab and avoid auxiliary sessions on menu gateways. */
+  terminalOnly?: boolean;
+  tunnelManagedKeyId?: string;
+  syncKeyRequirements?: import('./config-sync/key-bindings').LocalKeyRequirements;
+  requireKnownHostKey?: boolean;
   jumpHosts?: SshJumpHost[];
   sshConfigSource?: SshConfigSource;
 }
@@ -38,10 +48,21 @@ export interface SshExtendedOptions extends SshIdentityOptions {
 /** Keep every explicit mapping path in sync without copying runtime secrets. */
 export function sshExtendedOptions(source: SshExtendedOptions): SshExtendedOptions {
   return {
+    terminalOnly: source.terminalOnly,
+    credentialId: source.credentialId,
+    proxyCredentialId: source.proxyCredentialId,
+    vncCredentialId: source.vncCredentialId,
+    sudoCredentialId: source.sudoCredentialId,
+    tunnelCredentialId: source.tunnelCredentialId,
+    askForPassword: source.askForPassword,
+    managedKeyId: source.managedKeyId,
+    tunnelManagedKeyId: source.tunnelManagedKeyId,
+    syncKeyRequirements: source.syncKeyRequirements,
     identityFiles: source.identityFiles,
     identityAgent: source.identityAgent,
     identitiesOnly: source.identitiesOnly,
     connectTimeout: source.connectTimeout,
+    requireKnownHostKey: source.requireKnownHostKey,
     jumpHosts: source.jumpHosts,
     sshConfigSource: source.sshConfigSource,
   };
@@ -51,13 +72,16 @@ export interface SshAuthRequired {
   attempt_id: string;
   endpoint: string;
   key_path: string;
+  managed_key_id?: string;
   key_digest?: string;
   reason: 'encrypted_key' | 'incorrect_passphrase';
 }
 
 export interface SshAuthReply {
+  attempt_id?: string;
   endpoint: string;
   key_path: string;
+  managed_key_id?: string;
   key_digest?: string;
   passphrase?: string;
   skip?: boolean;
@@ -65,6 +89,8 @@ export interface SshAuthReply {
 }
 
 export interface SshIdentityRequest {
+  managed_key_id?: string;
+  tunnel_managed_key_id?: string;
   identity_files?: string[];
   identity_agent?: string;
   identities_only?: boolean;
@@ -75,9 +101,18 @@ export interface SshIdentityRequest {
 
 export function sshIdentityRequest(source: SshExtendedOptions): SshIdentityRequest {
   return {
-    identity_files: source.identityFiles,
+    identity_files: source.managedKeyId ? undefined : source.identityFiles,
     identity_agent: source.identityAgent,
     identities_only: source.identitiesOnly,
-    jump_hosts: source.jumpHosts,
+    jump_hosts: source.jumpHosts?.map(hop => {
+      if (hop.authMethod === 'keyboard-interactive') {
+        const interactive = { ...hop };
+        clearInteractiveCredentials(interactive);
+        return interactive;
+      }
+      if (!hop.managedKeyId) return hop;
+      const { privateKeyPath: _path, identityFiles: _files, passphrase: _phrase, ...managed } = hop;
+      return managed;
+    }),
   };
 }

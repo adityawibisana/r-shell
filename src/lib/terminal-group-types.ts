@@ -1,3 +1,5 @@
+import type { DesktopScalingMode } from './desktop-utils';
+
 /** 分屏方向 */
 export type SplitDirection = 'up' | 'down' | 'left' | 'right';
 
@@ -10,11 +12,16 @@ export type GridNode =
 export interface TerminalTab {
   id: string;
   name: string;
-  /** Tab type: 'terminal' for SSH PTY, 'file-browser' for SFTP/FTP, 'desktop' for RDP/VNC, 'editor' for remote file editing */
-  tabType?: 'terminal' | 'file-browser' | 'desktop' | 'editor';
+  /** 'terminal' includes SSH, Telnet, raw TCP and serial devices. */
+  tabType?: 'terminal' | 'local-terminal' | 'file-browser' | 'desktop' | 'editor' | 'dashboard';
+  /** Saved dashboard identity; dashboard tabs do not own terminal sessions. */
+  dashboardId?: string;
   protocol?: string;
+  /** Captured at login so editing a saved profile cannot change a live session. */
+  terminalOnly?: boolean;
   /** Display mode used by this desktop session, including unsaved connections. */
   rdpResolution?: string;
+  rdpScalingMode?: DesktopScalingMode;
   host?: string;
   username?: string;
   originalConnectionId?: string;
@@ -28,6 +35,10 @@ export interface TerminalTab {
   editorConnectionId?: string;
   /** Connection display name, retained if its terminal tab closes. */
   editorConnectionName?: string;
+}
+
+export function isInteractiveTerminalTab(tab: Pick<TerminalTab, 'tabType'>): boolean {
+  return tab.tabType === undefined || tab.tabType === 'terminal' || tab.tabType === 'local-terminal';
 }
 
 /** 终端组 */
@@ -64,9 +75,10 @@ export type TerminalGroupAction =
   | { type: 'MOVE_TAB_TO_NEW_GROUP'; groupId: string; tabId: string; direction: SplitDirection }
   | { type: 'MARK_TAB_UNREAD_OUTPUT'; tabId: string; reconnectCount: number }
   | { type: 'ACKNOWLEDGE_TAB_OUTPUT'; tabId: string }
-  | { type: 'UPDATE_TAB_STATUS'; tabId: string; status: 'connected' | 'connecting' | 'disconnected' | 'pending'; rdpResolution?: string }
+  | { type: 'UPDATE_TAB_STATUS'; tabId: string; status: TerminalTab['connectionStatus']; terminalOnly?: boolean; rdpResolution?: string; rdpScalingMode?: DesktopScalingMode }
   | { type: 'UPDATE_TAB_NAME'; tabId: string; name: string }
-  | { type: 'RECONNECT_TAB'; tabId: string }
+  | { type: 'UPDATE_TAB_CONNECTION'; tabId: string; connection: Pick<TerminalTab, 'name' | 'host' | 'username' | 'protocol' | 'tabType' | 'terminalOnly'> }
+  | { type: 'RECONNECT_TAB'; tabId: string; terminalOnly?: boolean }
   | { type: 'UPDATE_GRID_SIZES'; path: number[]; sizes: number[] }
   | { type: 'RESET_LAYOUT' }
   | { type: 'RESTORE_LAYOUT'; state: TerminalGroupState };

@@ -49,6 +49,30 @@ const initial = () =>
 
 describe('OpenSSH import merge', () => {
   beforeEach(() => localStorage.clear());
+  it('requires a new forwarding opt-in when an imported alias changes destination', () => {
+    const rules = [{ ruleId: 'proxy', name: 'Proxy', kind: 'dynamic' as const, bindAddress: '127.0.0.1', bindPort: 1080, startOnConnect: true }];
+    const saved = [{ ...initial()[0], forwardRules: rules }];
+    const incoming = entry();
+    incoming.config.host = 'new-host';
+    const result = mergeSshImport(saved, preview(incoming), [{ alias: 'prod' }], 'All Connections');
+    expect(result[0].forwardRules).toEqual([{ ...rules[0], startOnConnect: false }]);
+    expect(saved[0].forwardRules[0].startOnConnect).toBe(true);
+  });
+  it('keeps matching jump credentials but never sends an existing shared login to a retargeted alias', () => {
+    const saved = initial();
+    saved[0].authMethod = 'password';
+    saved[0].credentialId = 'fleet';
+    saved[0].sudoCredentialId = 'admin';
+    saved[0].jumpHosts![0].credentialId = 'bastion';
+    const incoming = entry();
+    incoming.config.host = 'replacement';
+    incoming.config.jumpHosts[0].compression = true;
+    const [updated] = mergeSshImport(saved, preview(incoming), [{ alias: 'prod' }], 'All Connections');
+    expect(updated.credentialId).toBeUndefined();
+    expect(updated.sudoCredentialId).toBeUndefined();
+    expect(updated.askForPassword).toBe(true);
+    expect(updated.jumpHosts![0].credentialId).toBe('bastion');
+  });
   it('keeps aliases on the same endpoint distinct and embeds unselected jump hosts', () => {
     const result = mergeSshImport(
       [],
@@ -163,8 +187,11 @@ describe('OpenSSH import merge', () => {
   });
   it('persists once and retains all import options through editing and SSH/SFTP request building', () => {
     ConnectionStorageManager.getFolders();
+    const incoming = entry();
+    incoming.config.requireKnownHostKey = true;
+    incoming.config.jumpHosts[0].requireKnownHostKey = true;
     ConnectionStorageManager.importSshConfig(
-      preview(entry()),
+      preview(incoming),
       [{ alias: 'prod' }],
       'All Connections'
     );
@@ -179,9 +206,14 @@ describe('OpenSSH import merge', () => {
         identity_files: ['/keys/app'],
         identity_agent: 'none',
         identities_only: true,
+        require_known_host_key: true,
         connect_timeout: 35,
-        jump_hosts: entry().config.jumpHosts,
+        jump_hosts: incoming.config.jumpHosts,
       });
     }
+    expect(saved.sshConfigSource?.snapshot).toMatchObject({
+      requireKnownHostKey: true,
+      jumpHosts: [{ requireKnownHostKey: true }],
+    });
   });
 });

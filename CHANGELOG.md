@@ -5,6 +5,373 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.6.1] - 2026-12-19
+
+### 🔖 R-Shell 3.6.1 — Directory Sync and Terminal Input
+
+Choose **Remote → Local** in **Compare / sync** to download missing files and folders, including empty directories. If you change the direction, comparison criteria or exclusions, run **Compare** again to review the new plan. Remote deletion is available only for **Local → Remote** and starts unchecked.
+
+In **Settings → Terminal → Mouse and Clipboard**, you can enable **Copy on selection** and **Paste on right-click** independently. Both are off by default. Use **Shift+right-click** to open the menu when right-click paste is enabled.
+
+### New Features 🎉
+
+- feat(terminal): open HTTP and HTTPS links, including OSC 8 links, in the system browser with Cmd+click on macOS or Ctrl+click on Windows and Linux by @GOODBOY008 (issue #416)
+- feat(terminal): copy a completed mouse selection and paste with a right-click when enabled by @GOODBOY008 (issue #11)
+- feat(monitor): show compact bars for the 1-, 5- and 15-minute load averages relative to the host’s logical CPU count by @GOODBOY008 in #431
+
+### Bug Fixes 🐛
+
+- fix(sync): include files found only on the source side, create missing directories on the destination and keep nested transfers within the selected local folder by @GOODBOY008
+- fix(terminal): reduce dropped and repeated characters when typing quickly with Apple Pinyin and Caps Lock on macOS by @GOODBOY008 (issue #1)
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) for these changes and to the users who reported the terminal issues.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.6.0...v3.6.1
+
+## [3.6.0] - 2026-12-18
+
+### 🔖 R-Shell 3.6 — macOS Screen Sharing, RDP Audio and Clipboard, and New Terminal Protocols
+
+Choose **VNC → macOS Screen Sharing** to sign in with an authorized Mac account. You can leave the Mac's legacy VNC password disabled. Apple Remote Desktop authentication protects your login credentials only. Use a trusted network or an [SSH tunnel](https://github.com/GOODBOY008/r-shell/blob/v3.6.0/docs/macos-screen-sharing.md) to protect the session.
+
+For a trusted RDP connection, enable **Share Clipboard** or **Play remote audio on this device**, then reconnect. Both options are off by default. You can mute each session separately.
+
+Use **Serial** to open a device such as `COM3` or `/dev/ttyUSB0`. Match the baud rate to your device. Use **Telnet** and **Raw** only on trusted networks because they send everything you type in plaintext, including passwords.
+
+**Cloud sync users** should update every device before choosing **Apply and sync**. Web and Serial connections and saved RDP audio preferences require format v4. Saved macOS Screen Sharing connections require v5. Keep secrets out of Web addresses because backups and sync include the full URL even when password transfer is off.
+
+### New Features 🎉
+
+- feat(vnc): sign in to macOS Screen Sharing with a Mac account and prompt for the password on each connection by @GOODBOY008 in #430
+- feat(rdp): play remote audio and share text and images in both directions, plus files and folders on macOS and Windows by @GOODBOY008 in #426
+- feat(terminal): open Telnet, raw TCP and serial sessions and keep the terminal output visible after disconnecting by @GOODBOY008 in #427
+- feat(connections): validate saved Web addresses and include them in backups and cloud sync by @GOODBOY008 in #424
+- feat(connections): open saved sites in the default browser and review imported or synced addresses before opening them by @GOODBOY008 in #425
+
+### Bug Fixes 🐛
+
+- fix(sync): ask for approval before upgrading the sync format for Serial settings or RDP audio preferences, even when no items changed by @GOODBOY008 in #429
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) for all six contributions in this release.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.5.0...v3.6.0
+
+## [3.5.0] - 2026-12-15
+
+### 🔖 R-Shell 3.5 — SSH Port Forwarding, Shared Credentials, and MFA
+
+Open **Port Forwarding** in a connected SSH tab to start a temporary tunnel or save a rule for later. Use **Copy from…** to reuse rules on another connection. Copied rules start manually so you can check the listener and destination before enabling **Start on connect**.
+
+You can now link several connections to one account under **Settings → Security → Shared credentials**. After changing the password on the server, update it once in R-Shell. Linked connections use it at the next login.
+
+**Cloud sync users** should update R-Shell on all devices before approving a sync format upgrade for shared credentials or password prompts. Syncing credentials remains optional.
+
+### New Features 🎉
+
+- feat(forwarding): manage SOCKS listeners in the SSH tab that owns them and stop them when the session closes by @GOODBOY008 in #412
+- feat(forwarding): create local TCP forwards and choose which saved rules start on connect by @GOODBOY008 in #413
+- feat(forwarding): listen on a remote TCP port and confirm that the SSH server releases it when stopped by @GOODBOY008 in #414
+- feat(forwarding): show traffic in both directions, uptime, and the five most recent errors for each run by @GOODBOY008 in #421
+- feat(forwarding): copy selected rules between saved SSH connections by @GOODBOY008 in #422
+- feat(credentials): link connections to shared credentials, review where each account is used, and update its saved password in one place by @GOODBOY008 in #417
+- feat(ssh): answer keyboard-interactive MFA prompts on servers and jump hosts and use terminal-only sessions for gateways with menus by @sunxiaobin89 and @GOODBOY008 in #418
+- feat(i18n): add Arabic (Egypt) and support the language in Settings search and cloud sync by @moamen-ui and @GOODBOY008 in #420
+
+### Bug Fixes 🐛
+
+- fix(rdp): keep Windows Remote Desktop Services connections from failing when network probes arrive during licensing by @GOODBOY008 in #411
+
+### Other Changes
+
+- test(x11): restore the SSH configuration used by the X11 forwarding tests by @GOODBOY008 in #409
+- test(monitor): give Docker CPU tests time to start on slow Windows runners and limit how long each shell command can run by @GOODBOY008 in #419
+
+### Contributors
+
+Thanks to [@sunxiaobin89](https://github.com/sunxiaobin89) for SSH authentication and gateway support, [@moamen-ui](https://github.com/moamen-ui) for Arabic localization, and [@GOODBOY008](https://github.com/GOODBOY008) for port forwarding, shared credentials, the RDP fix, and integration work.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.5...v3.5.0
+
+## [3.4.5] - 2026-12-12
+
+### 🔖 R-Shell 3.4.5 — Custom Font Storage and SFTP Start Folders
+
+Close older R-Shell windows before upgrading. On first launch, R-Shell moves your imported fonts into the app data directory and keeps your saved terminal and editor selections. Font files stay on this device. If the move fails, your existing fonts remain available in read-only mode and R-Shell retries on the next launch.
+
+Standalone SFTP sessions now open in the remote login directory. If the server cannot provide an absolute home path, both file browsers start at `/`.
+
+### New Features 🎉
+
+- feat(fonts): store desktop fonts in app data and load them in detached editors by @sunxiaobin89 and @GOODBOY008 in #406
+
+### Bug Fixes 🐛
+
+- fix(fonts): limit new imports to 5 MB, reuse identical files, and cancel pending removal when the same font is imported again by @sunxiaobin89 and @GOODBOY008 in #404
+- fix(sftp): open standalone sessions in the remote login directory and retry unresolved paths on reconnect by @GOODBOY008 in #400
+- fix(file-browser): use the filesystem root when remote home lookup fails or returns a relative path by @sunxiaobin89 in #403
+- fix(layout): align terminal, file browser, and sidebar spacing and keep the active split visible by @sunxiaobin89 in #407
+
+### Other Changes
+
+- refactor(shortcuts): use consistent platform detection for keyboard shortcuts by @sunxiaobin89 in #405
+- chore(ui): remove the unused SFTP panel and basic log viewer by @sunxiaobin89 in #401
+
+### Contributors
+
+Thanks to [@sunxiaobin89](https://github.com/sunxiaobin89) and [@GOODBOY008](https://github.com/GOODBOY008) for this release.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.4...v3.4.5
+
+## [3.4.4] - 2026-12-04
+
+### 🔖 R-Shell 3.4.4 — Custom Fonts and macOS Monitoring
+
+Import a Nerd Font in Settings → Terminal or Editor to display prompt icons without installing the font on your operating system. The file stays on this device. Saving applies the font to open terminals and editors, and cancelling a removal keeps the font available.
+
+### New Features 🎉
+
+- feat(settings): import TTF, OTF, WOFF, and WOFF2 files for terminal and editor text by @ahsanf in #396
+- feat(monitor): show Apple Silicon GPU model, utilization, and memory usage reported by macOS by @sunxiaobin89 in #383
+
+### Bug Fixes 🐛
+
+- fix(settings): preserve same-named font imports, defer removal until Save, reset affected terminal and editor preferences, and translate picker and storage messages by @GOODBOY008 in #399
+- fix(file-browser): open the remote login user's home directory on SSH and SFTP connections by @sunxiaobin89 in #380
+- fix(terminal): keep the file browser and monitor attached to the last connected tab when a split opens an empty pane by @sunxiaobin89 in #381
+- fix(terminal): let the file browser follow directory changes in remote zsh sessions using OSC 7 by @sunxiaobin89 in #382
+- fix(logs): discover macOS log files on hosts that use BSD `find` by @sunxiaobin89 in #384
+- fix(window): preserve error handling when closing an empty window while integrating the frontend and Rust changes by @GOODBOY008 in #393
+
+### Performance Improvements 🚀
+
+- perf(frontend): split vendor bundles and load CodeMirror when a file editor opens by @sunxiaobin89 in #387
+- perf(i18n): load non-English language packs on demand and keep the selected language consistent through startup and recovery by @sunxiaobin89 and @GOODBOY008 in #395
+
+### Other Changes
+
+- chore(frontend): remove unused React imports and enforce ESLint in CI by @sunxiaobin89 in #385
+- chore(rust): resolve Clippy warnings across all targets, format the crate, and enforce both checks in CI by @sunxiaobin89 in #386, #390, #391, and #392
+- test(frontend): reuse jsdom environments across tests and remove order dependencies from shuffled suites by @sunxiaobin89 in #388, #389, and #397
+- chore(repo): ignore local agent tooling directories by @sunxiaobin89 in #394
+- chore(website): publish the IndexNow ownership verification file by @GOODBOY008 in #398
+
+### Contributors
+
+Thanks to [@ahsanf](https://github.com/ahsanf) for the custom-font feature, [@sunxiaobin89](https://github.com/sunxiaobin89) for the terminal, monitoring, performance, and test improvements, and [@GOODBOY008](https://github.com/GOODBOY008) for integrating the changes and hardening font persistence.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.3...v3.4.4
+
+## [3.4.3] - 2026-12-02
+
+### 🔖 R-Shell 3.4.3 — Managed SSH Keys
+
+Import an SSH private key once in Settings → Security → SSH keys, then select it for SSH, SFTP, or jump hosts. Keys stay on the current device by default. To include a key in encrypted backups or cloud sync, mark it portable and enable private-key export or sync.
+
+The first sync that publishes a managed key or key reference asks you to upgrade the sync space. Update the other devices sharing that space before syncing them again. Backups containing managed keys or references require v3.4.3 or later.
+
+### New Features 🎉
+
+- feat(ssh): add a managed SSH key vault with encrypted backup and sync by @GOODBOY008 in #367
+
+### Documentation 📚
+
+- docs(website): improve search discovery for the bilingual site and guides by @GOODBOY008 in #368
+
+### Other Changes
+
+- chore(ci): update actions/setup-python from v6 to v7 by @dependabot[bot] in #369
+- chore(deps): update Rust dependencies by @dependabot[bot] in #370
+- chore(deps): update 15 JavaScript dependencies by @dependabot[bot] in #371
+- chore(deps): update react-i18next from 17.1.13 to 18.0.3 by @dependabot[bot] in #372
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) and [Dependabot](https://github.com/apps/dependabot).
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.2...v3.4.3
+
+## [3.4.2] - 2026-11-28
+
+### 🔖 R-Shell 3.4.2 — Signed Update Failover
+
+R-Shell can now download signed updates from Cloudflare when GitHub is unavailable. The new English and Chinese website includes a handbook, installer downloads, and SHA-256 checksums.
+
+### New Features 🎉
+
+- feat(updater): add signed update failover and publish the bilingual website by @GOODBOY008 in #362
+
+### Bug Fixes 🐛
+
+- fix(rdp): keep xrdp sessions active during desktop resize by @GOODBOY008 in #358
+- fix(terminal): close the tab when its top-level shell exits cleanly by @GOODBOY008 in #360
+- fix(sessions): require an authenticated bridge endpoint for SSH, RDP, and VNC tabs by @GOODBOY008 in #364
+
+### Documentation 📚
+
+- docs(readme): link the official website, handbook, and download mirrors by @GOODBOY008 in #363
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) for these changes and [@twkrol](https://github.com/twkrol) for reporting the bridge connection issue.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.1...v3.4.2
+
+## [3.4.1] - 2026-11-24
+
+### 🔖 R-Shell 3.4.1 — Local Terminal Tabs
+
+Open a local shell alongside an SSH session with Cmd+Shift+T on macOS or Ctrl+Shift+T on Windows and Linux. Cloud sync keeps terminal, editor, and remote desktop input available while applying changes. Clearing an explicit SSH key lets synced devices use their default keys again. The RDP viewer now follows xrdp desktop size changes after login.
+
+### New Features 🎉
+
+- feat(terminal): open local shells alongside remote sessions by @GOODBOY008 in #349
+
+### Bug Fixes 🐛
+
+- fix(cloud-sync): keep session input usable while a sync is applied by @twkrol in #348
+- fix(cloud-sync): honor an explicit SSH key removal across synced devices by @twkrol in #346
+- fix(rdp): keep the viewer in sync with xrdp desktop resizes by @GOODBOY008 in #350
+
+### Other Changes
+
+- chore(deps): update six Rust dependencies by @dependabot[bot] in #351
+- chore(deps): upgrade the FTP client library `suppaftp` to 13.0.0 by @dependabot[bot] in #352
+- chore(deps): apply 20 npm minor and patch updates by @dependabot[bot] in #353
+- chore(deps): upgrade `i18next` to 27.2.2 by @dependabot[bot] in #354
+- chore(deps-dev): upgrade `@testing-library/jest-dom` to 8.0.0 by @dependabot[bot] in #355
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) and [@twkrol](https://github.com/twkrol) for the terminal, cloud sync, and RDP changes. [Dependabot](https://github.com/apps/dependabot) contributed the dependency updates.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.4.0...v3.4.1
+
+## [3.4.0] - 2026-11-21
+
+### 🔖 R-Shell 3.4.0 — Compressed Folder Transfers
+
+Queue a folder upload or download as one cancellable transfer. SSH and SFTP can send the folder as a compressed archive, and FTP and FTPS use compression when the server supports it. Credential exports can now carry WebDAV or S3 storage settings to a new device. In the terminal, tmux redraws preserve the cursor column.
+
+### New Features 🎉
+
+- feat(files): compress folder uploads and downloads by @GOODBOY008 in #329
+- feat(settings): include cloud sync storage settings in credential exports by @twkrol in #339
+- feat(cloud-sync): show a mask for secret fields with a saved value by @twkrol in #341
+
+### Bug Fixes 🐛
+
+- fix(terminal): preserve the cursor column during tmux redraws by @GOODBOY008 in #345
+- fix(ssh): run file and log commands through the POSIX shell by @twkrol in #335
+- fix(deps): update rustls-webpki to 0.103.16 and rustls to 0.23.46 by @twkrol in #337
+
+### Other Changes
+
+- chore(ssh): remove the unused `ssh_tab_complete` command by @twkrol in #343
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) and [@twkrol](https://github.com/twkrol) for contributing to this release.
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.3.0...v3.4.0
+
+## [3.3.0] - 2026-11-18
+
+### 🔖 R-Shell 3.3.0 — Encrypted Configuration Sync
+
+Sync connections, snippets, preferences, and dashboards across macOS, Windows, and Linux using your own WebDAV server or S3-compatible bucket. R-Shell encrypts the configuration before upload and lets you review conflicting edits. Saved credentials are opt-in. The redesigned FTP, FTPS, and SFTP workspace shows which files will move and where they will land, even in a narrow window.
+
+### New Features 🎉
+
+- feat(sync): add encrypted cross-platform configuration sync with WebDAV and conflict review by @GOODBOY008 in #324
+- feat(sync): support S3-compatible buckets for encrypted configuration storage by @GOODBOY008 in #327
+- feat(files): redesign the dual-pane transfer workspace with independent navigation and explicit transfer destinations by @GOODBOY008 in #326
+- feat(rdp): remember the last scaling mode for each saved connection by @GOODBOY008 in #320
+- feat(monitor): improve charts and keep enabled monitors collecting session history across tab switches by @GOODBOY008 in #311
+- feat(i18n): add Brazilian Portuguese localization by @GOODBOY008 in #319
+
+### Bug Fixes 🐛
+
+- fix(appimage): bundle the FreeType library used by WebKitGTK on Linux by @GOODBOY008 in #323
+- fix(input): finish IME composition before handling Enter and use in-app dialogs to create remote files and folders by @GOODBOY008 in #321
+- fix(files): repair copy and paste in the SSH file browser by @GOODBOY008 in #315
+- fix(ssh): honor strict host key settings when importing OpenSSH connections by @GOODBOY008 in #310
+
+### Documentation 📚
+
+- docs: showcase the SSH workspace and multi-host dashboards in the README by @GOODBOY008 in #312
+- docs: add GitHub forms for bug reports, feature requests, questions, and ideas by @GOODBOY008 in #313
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) for contributing to this release!
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.2.0...v3.3.0
+
+## [3.2.0] - 2026-11-11
+
+### 🔖 R-Shell 3.2.0 — Multi-Host Dashboards
+
+Build dashboards that collect metrics from multiple saved SSH connections. Combine templates for Linux hosts, Docker, storage, processes, networking, systemd, and NVIDIA GPUs, then arrange live metrics alongside text and Markdown in resizable cards. Dashboards reuse compatible SSH connections and limit retained output to reduce memory usage.
+
+### New Features 🎉
+
+- feat(dashboard): expand templates and compose mixed-host boards by @GOODBOY008 in #309
+- feat(dashboard): add multi-host dashboards with templates and resizable layouts by @GOODBOY008 in #307
+- feat(monitor): add customizable dashboards and multicolumn layouts by @GOODBOY008 in #306
+- feat(monitor): visualize logical CPU usage with compact bars by @GOODBOY008 in #304
+
+### Bug Fixes 🐛
+
+- fix(connections): distinguish desktop and file transfer icons by @GOODBOY008 in #305
+- fix(settings): restore defaults and display saved font families by @GOODBOY008 in #303
+
+### Performance Improvements 🚀
+
+- perf(dashboard): reuse SSH transports and reduce memory overhead by @GOODBOY008 in #308
+
+### Other Changes
+
+- chore(deps-dev): bump jsdom from 30.1.3 to 31.0.0 by @dependabot[bot] in #301
+- chore(deps): bump the npm-minor-patch group across 1 directory with 10 updates by @dependabot[bot] in #300
+- chore(deps): bump the cargo-minor-patch group across 1 directory with 3 updates by @dependabot[bot] in #299
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008) and [@dependabot[bot]](https://github.com/apps/dependabot) for contributing to this release! 🙏
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.1.4...v3.2.0
+
+## [3.1.4] - 2026-11-09
+
+### 🔖 R-Shell 3.1.4 — System Overview & Workspace Polish
+
+This patch refreshes System Overview with compact gauges, CPU and memory history, and readable memory capacity units. Background images now span the whole workspace, blank secret fields restore correctly, and the main window closes cleanly on Windows and Linux.
+
+### New Features 🎉
+
+- feat(monitor): redesign System Overview by @GOODBOY008 in #302
+- feat(ui): render the background image across the whole app by @sunxiaobin89 in #296
+
+### Bug Fixes 🐛
+
+- fix(settings): restore blank secret fields as blank, not sealed by @twkrol in #294
+- fix(window): allow clean main-window close on Windows and Linux by @GOODBOY008 in #298
+
+### Other Changes
+
+- chore(deps): run Dependabot updates monthly by @GOODBOY008
+
+### Contributors
+
+Thanks to [@GOODBOY008](https://github.com/GOODBOY008), [@sunxiaobin89](https://github.com/sunxiaobin89), and [@twkrol](https://github.com/twkrol) for contributing to this release! 🙏
+
+**Full Changelog**: https://github.com/GOODBOY008/r-shell/compare/v3.1.3...v3.1.4
+
+
 ## [3.1.3] - 2026-11-08
 
 ### 🔖 R-Shell 3.1.3 — Encrypted Backups & Remote Access

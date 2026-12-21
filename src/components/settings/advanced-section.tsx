@@ -1,4 +1,5 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { useTranslation } from 'react-i18next';
 import { notify } from '@/lib/notifications';
 import { writeText as writeClipboardText } from '@tauri-apps/plugin-clipboard-manager';
@@ -34,6 +35,7 @@ import {
   isCurrentChannelEligible,
   type UpdateContext,
 } from '@/lib/update-channel';
+import { refreshSyncStatus } from '@/lib/config-sync/controller';
 import { englishText, settingMatchesQuery } from './shared';
 
 /** Shortest export passphrase accepted; it is the only thing protecting the block. */
@@ -69,15 +71,29 @@ export function AdvancedSection({
   const [isExporting, setIsExporting] = useState(false);
   const [isImporting, setIsImporting] = useState(false);
   const [includeCredentials, setIncludeCredentials] = useState(false);
+  const [includeKeys, setIncludeKeys] = useState(false);
+  const [portableIds, setPortableIds] = useState<string[] | null>(null);
+  const [keyListFailed, setKeyListFailed] = useState(false);
+  useEffect(() => {
+    if (!includeKeys) return;
+    let active = true;
+    void invoke<{ id: string; portable: boolean }[]>('managed_key_list').then(keys => {
+      if (active) setPortableIds(keys.filter(key => key.portable).map(key => key.id));
+    }).catch(() => { if (active) setKeyListFailed(true); });
+    return () => { active = false; };
+  }, [includeKeys]);
+
   const [exportPassphrase, setExportPassphrase] = useState('');
   const [exportPassphraseRepeat, setExportPassphraseRepeat] = useState('');
   const [importPassphrase, setImportPassphrase] = useState('');
   const [passphrasePrompt, setPassphrasePrompt] = useState({ open: false, wrong: false });
   const passphraseResolver = useRef<((answer: string | null | undefined) => void) | null>(null);
 
-  const passphraseMismatch = includeCredentials && exportPassphrase !== exportPassphraseRepeat;
+  const encryptedExport = includeCredentials || includeKeys;
+  const passphraseMismatch = encryptedExport && exportPassphrase !== exportPassphraseRepeat;
   const exportBlocked =
-    includeCredentials && (exportPassphrase.length < MIN_PASSPHRASE_LENGTH || passphraseMismatch);
+    (includeKeys && !portableIds?.length) ||
+    (encryptedExport && (exportPassphrase.length < MIN_PASSPHRASE_LENGTH || passphraseMismatch));
 
   /**
    * Ask for the credentials passphrase. Resolves the passphrase, `null` for
@@ -107,6 +123,7 @@ export function AdvancedSection({
     try {
       const saved = await exportAllConfig({
         credentialsPassphrase: includeCredentials ? exportPassphrase : undefined,
+        ...(includeKeys && portableIds && { managedKeys: { passphrase: exportPassphrase, expectedIds: portableIds } }),
       });
       if (saved) {
         notify.success(t('settings.advanced.exportSuccess'));
@@ -114,6 +131,10 @@ export function AdvancedSection({
         notify.info(t('settings.advanced.exportCancelled'));
       }
     } catch (error) {
+      if (String(error).includes('BACKUP_KEYS_CHANGED')) {
+        notify.error(t('settings.advanced.managedKeysChanged'));
+        return;
+      }
       console.error('[export-config]', error);
       notify.error(t('settings.advanced.exportFailed'), {
         description: error instanceof Error ? error.message : String(error),
@@ -122,6 +143,8 @@ export function AdvancedSection({
       // A typed passphrase never outlives the attempt, whatever its outcome.
       setExportPassphrase('');
       setExportPassphraseRepeat('');
+      setIncludeKeys(false);
+      setPortableIds(null);
       setIsExporting(false);
     }
   };
@@ -173,6 +196,13 @@ export function AdvancedSection({
       }
       if (result.credentials > 0) {
         summary.push(t('settings.advanced.importCredentialsRestored', { count: result.credentials }));
+      }
+      if (result.syncStorage === 'restored') {
+        summary.push(t('settings.advanced.importSyncStorageRestored'));
+        // Show the restored storage in the Cloud sync section right away.
+        void refreshSyncStatus().catch((error: unknown) => console.warn('[config-sync] status refresh failed:', error));
+      } else if (result.syncStorage === 'kept') {
+        summary.push(t('settings.advanced.importSyncStorageKept'));
       }
       notify.success(t('settings.advanced.importSuccess'), { description: summary.join(' ') });
       onConfigImported();
@@ -375,7 +405,23 @@ export function AdvancedSection({
                       {t('settings.advanced.exportIncludeCredentials')}
                     </label>
                   </div>
-                  {includeCredentials && (
+                  <div className="flex items-center gap-2">
+                    <Checkbox id="export-include-keys" checked={includeKeys} onCheckedChange={checked => {
+                      setPortableIds(null);
+                      setKeyListFailed(false);
+                      setIncludeKeys(checked === true);
+                    }} />
+                    <Label htmlFor="export-include-keys" className="text-xs text-muted-foreground cursor-pointer">
+                      {t('settings.advanced.exportManagedKeys')}
+                    </Label>
+                  </div>
+                  {includeKeys && (keyListFailed || portableIds) && (
+                    <p role="status" className="text-xs text-muted-foreground">
+                      {keyListFailed ? t('settings.advanced.managedKeysUnavailable')
+                        : t('settings.advanced.managedKeysCount', { total: portableIds?.length ?? 0 })}
+                    </p>
+                  )}
+                  {encryptedExport && (
                     <div className="grid gap-3 sm:grid-cols-2">
                       <div className="space-y-1.5">
                         <Label htmlFor="export-passphrase" className="text-xs">
@@ -408,6 +454,9 @@ export function AdvancedSection({
                           ? t('settings.advanced.exportPassphraseMismatch')
                           : t('settings.advanced.exportPassphraseHint', { min: MIN_PASSPHRASE_LENGTH })}
                       </p>
+                      {includeCredentials && <p className="sm:col-span-2 text-xs text-muted-foreground">
+                        {t('settings.advanced.exportSyncStorageNote')}
+                      </p>}
                     </div>
                   )}
                 </div>

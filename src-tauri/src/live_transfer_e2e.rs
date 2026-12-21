@@ -23,7 +23,9 @@ fn config(name: &str) -> SshConfig {
     .unwrap();
     let c = &conns[name];
     // A dev build's key file, or the installed app's OS-keychain key.
-    let key_file = std::env::var("RSHELL_LIVE_MASTER_KEY").ok().map(std::path::PathBuf::from);
+    let key_file = std::env::var("RSHELL_LIVE_MASTER_KEY")
+        .ok()
+        .map(std::path::PathBuf::from);
     let key = crate::commands::master_key(key_file.as_deref()).unwrap();
     let open = |field: &str| -> Option<String> {
         let sealed = c[field].as_str().unwrap_or("");
@@ -47,8 +49,10 @@ fn config(name: &str) -> SshConfig {
         proxy: None,
         tunnel: None,
         host_key_policy: Default::default(),
+        require_known_host_key: false,
         connect_timeout: 15,
         x11: None,
+        terminal_only: false,
     }
 }
 
@@ -81,34 +85,75 @@ async fn scenarios(a: &Session, b: &Session, tag: &str) {
     let src = local_file("new-cert\n");
     let dest = format!("{etc}-new.crt");
     let n = crate::sudo_upload::upload_file(
-        std::slice::from_ref(a), src.to_str().unwrap(), &dest, None, &cancel,
+        std::slice::from_ref(a),
+        src.to_str().unwrap(),
+        &dest,
+        None,
+        &cancel,
     )
     .await
     .expect("sudo upload of a new file");
     assert_eq!(n, 9);
-    assert_eq!(sh(a, &format!("sudo -n stat -c '%U %a' {}", quote(&dest))).await, "root 644");
-    assert_eq!(sh(a, &format!("sudo -n cat {}", quote(&dest))).await, "new-cert");
+    assert_eq!(
+        sh(a, &format!("sudo -n stat -c '%U %a' {}", quote(&dest))).await,
+        "root 644"
+    );
+    assert_eq!(
+        sh(a, &format!("sudo -n cat {}", quote(&dest))).await,
+        "new-cert"
+    );
     println!("ok 1: new file in /etc installed via sudo (root 644)");
 
     // 2. Replacing an existing root 0600 file keeps owner and mode.
     let dest = format!("{etc}-existing.key");
-    sh(a, &format!("echo old | sudo -n tee {d} >/dev/null && sudo -n chmod 600 {d}", d = quote(&dest))).await;
+    sh(
+        a,
+        &format!(
+            "echo old | sudo -n tee {d} >/dev/null && sudo -n chmod 600 {d}",
+            d = quote(&dest)
+        ),
+    )
+    .await;
     let src = local_file("replaced\n");
-    crate::sudo_upload::upload_file(std::slice::from_ref(a), src.to_str().unwrap(), &dest, None, &cancel)
-        .await
-        .expect("sudo upload over an existing file");
-    assert_eq!(sh(a, &format!("sudo -n stat -c '%U %a' {}", quote(&dest))).await, "root 600");
-    assert_eq!(sh(a, &format!("sudo -n cat {}", quote(&dest))).await, "replaced");
+    crate::sudo_upload::upload_file(
+        std::slice::from_ref(a),
+        src.to_str().unwrap(),
+        &dest,
+        None,
+        &cancel,
+    )
+    .await
+    .expect("sudo upload over an existing file");
+    assert_eq!(
+        sh(a, &format!("sudo -n stat -c '%U %a' {}", quote(&dest))).await,
+        "root 600"
+    );
+    assert_eq!(
+        sh(a, &format!("sudo -n cat {}", quote(&dest))).await,
+        "replaced"
+    );
     println!("ok 2: overwrite kept root 600");
 
     // 3. A writable target takes the plain SFTP path (owned by the user).
     let dest = format!("{tmp}-plain.txt");
     let src = local_file("plain\n");
-    crate::sudo_upload::upload_file(std::slice::from_ref(a), src.to_str().unwrap(), &dest, None, &cancel)
-        .await
-        .unwrap();
-    assert_eq!(sh(a, &format!("stat -c '%U' {}", quote(&dest))).await, "ubuntu");
-    assert_eq!(sh(a, "ls /tmp/.rshell-upload.* 2>/dev/null | wc -l").await, "0");
+    crate::sudo_upload::upload_file(
+        std::slice::from_ref(a),
+        src.to_str().unwrap(),
+        &dest,
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sh(a, &format!("stat -c '%U' {}", quote(&dest))).await,
+        "ubuntu"
+    );
+    assert_eq!(
+        sh(a, "ls /tmp/.rshell-upload.* 2>/dev/null | wc -l").await,
+        "0"
+    );
     println!("ok 3: writable target uploaded without sudo; no temp files left");
 
     // 4. Cross-session file copy A → B into a root-owned directory.
@@ -118,7 +163,10 @@ async fn scenarios(a: &Session, b: &Session, tag: &str) {
     crate::cross_copy::copy(a, &src_path, false, b, &dest, &cancel)
         .await
         .expect("cross-session file copy");
-    assert_eq!(sh(b, &format!("sudo -n cat {}", quote(&dest))).await, "cross");
+    assert_eq!(
+        sh(b, &format!("sudo -n cat {}", quote(&dest))).await,
+        "cross"
+    );
     println!("ok 4: cross-session file copy into /etc");
 
     // 5. Cross-session directory copy, to a writable and a root-owned parent.
@@ -133,12 +181,18 @@ async fn scenarios(a: &Session, b: &Session, tag: &str) {
         .await
         .expect("cross-session dir copy to /tmp");
     assert_eq!(sh(b, &format!("cat {}/a.txt", quote(&copy))).await, "one");
-    assert_eq!(sh(b, &format!("stat -c '%a' {}/sub/run.sh", quote(&copy))).await, "755");
+    assert_eq!(
+        sh(b, &format!("stat -c '%a' {}/sub/run.sh", quote(&copy))).await,
+        "755"
+    );
     let etc_copy = format!("{etc}-dir-copy");
     crate::cross_copy::copy(a, &dir, true, b, &etc_copy, &cancel)
         .await
         .expect("cross-session dir copy to /etc");
-    assert_eq!(sh(b, &format!("sudo -n cat {}/a.txt", quote(&etc_copy))).await, "one");
+    assert_eq!(
+        sh(b, &format!("sudo -n cat {}/a.txt", quote(&etc_copy))).await,
+        "one"
+    );
     println!("ok 5: cross-session directory copy to /tmp and /etc (modes kept)");
 
     // 6. An existing destination directory is refused, not merged.
@@ -146,10 +200,16 @@ async fn scenarios(a: &Session, b: &Session, tag: &str) {
         .await
         .expect_err("existing destination must be refused");
     assert!(err.to_string().contains("already exists"), "{err}");
-    assert_eq!(sh(b, &format!("ls {}", quote(&copy))).await.lines().count(), 2);
+    assert_eq!(
+        sh(b, &format!("ls {}", quote(&copy))).await.lines().count(),
+        2
+    );
     println!("ok 6: existing destination refused: {err}");
 
-    assert_eq!(sh(b, "ls -d /tmp/.rshell-copy.* 2>/dev/null | wc -l").await, "0");
+    assert_eq!(
+        sh(b, "ls -d /tmp/.rshell-copy.* 2>/dev/null | wc -l").await,
+        "0"
+    );
     println!("ok: no staging files left on the server");
 }
 
@@ -171,8 +231,15 @@ async fn live_transfer_against_real_server() {
 
     let cleanup = format!("sudo -n rm -rf /etc/rshell-live-{tag}* /tmp/rshell-live-{tag}*");
     let _ = exec(&a, &cleanup).await;
-    let left = exec(&a, &format!("ls -d /etc/rshell-live-{tag}* /tmp/rshell-live-{tag}* 2>/dev/null | wc -l")).await;
-    println!("cleanup: leftover entries = {:?}", left.map(|(_, o)| o.trim().to_string()));
+    let left = exec(
+        &a,
+        &format!("ls -d /etc/rshell-live-{tag}* /tmp/rshell-live-{tag}* 2>/dev/null | wc -l"),
+    )
+    .await;
+    println!(
+        "cleanup: leftover entries = {:?}",
+        left.map(|(_, o)| o.trim().to_string())
+    );
     let _ = client_a.disconnect().await;
     let _ = client_b.disconnect().await;
     if let Err(e) = result {

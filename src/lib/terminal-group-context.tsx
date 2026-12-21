@@ -14,6 +14,7 @@ interface TerminalGroupContextType {
   /** 当前活动连接信息（驱动面板联动） */
   activeConnection: {
     connectionId: string;
+    savedConnectionId?: string;
     name: string;
     protocol: string;
     host?: string;
@@ -55,7 +56,9 @@ function initializeState(): TerminalGroupState {
       ...group,
       tabs: group.tabs.map((tab) => ({
         ...tab,
-        connectionStatus: 'pending' as const,
+        // A restored local tab will use the current device preference on launch.
+        name: tab.tabType === 'local-terminal' ? '' : tab.name,
+        connectionStatus: tab.tabType === 'dashboard' ? 'disconnected' as const : 'pending' as const,
       })),
     };
     for (const tab of group.tabs) {
@@ -70,6 +73,19 @@ export function TerminalGroupProvider({ children }: { children: React.ReactNode 
 
   const isInitialMount = useRef(true);
   const prevGroupCountRef = useRef(Object.keys(state.groups).length);
+  // An empty split inherits the panels of the tab the user just left.
+  const lastConnectionTabIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const group = state.groups[state.activeGroupId];
+    const tab = group?.tabs.find((t) => t.id === group.activeTabId);
+    if (!tab) return;
+    // Legacy SSH tabs can lack a type or protocol. Clear the fallback when
+    // leaving a tab whose protocol cannot serve the SSH panels.
+    const supportsPanels = (tab.tabType === undefined || tab.tabType === 'terminal' || tab.tabType === 'editor')
+      && (!tab.protocol || tab.protocol === 'SSH');
+    lastConnectionTabIdRef.current = supportsPanels ? tab.id : null;
+  }, [state.activeGroupId, state.groups]);
 
   // Save state on every change (skip the initial mount to avoid re-saving loaded state)
   useEffect(() => {
@@ -99,14 +115,34 @@ export function TerminalGroupProvider({ children }: { children: React.ReactNode 
   const contextValue = useMemo(() => {
     const activeGroup = state.groups[state.activeGroupId] ?? null;
     const activeTab = activeGroup?.tabs.find((t) => t.id === activeGroup.activeTabId) ?? null;
-    const activeConnection = activeTab
+
+    // Keep the panels bound to the last real connection when the active group
+    // is empty (right after a split). Resolve the id against live state so the
+    // fallback reflects the tab's current status, not a stale snapshot.
+    let fallbackTab: TerminalTab | null = null;
+    const lastConnectionTabId = lastConnectionTabIdRef.current;
+    if (!activeTab && lastConnectionTabId) {
+      const fallbackGroupId = state.tabToGroupMap[lastConnectionTabId];
+      fallbackTab = state.groups[fallbackGroupId]?.tabs.find(
+        (t) => t.id === lastConnectionTabId,
+      ) ?? null;
+    }
+    const connectionTab = activeTab ?? fallbackTab;
+
+    // An editor's creation-time status can outlive reconnects or the owning tab.
+    const editorOwnerId = connectionTab?.tabType === 'editor' ? connectionTab.editorConnectionId : undefined;
+    const editorOwner = editorOwnerId
+      ? state.groups[state.tabToGroupMap[editorOwnerId]]?.tabs.find(tab => tab.id === editorOwnerId)
+      : undefined;
+    const activeConnection = connectionTab && connectionTab.tabType !== 'dashboard' && connectionTab.tabType !== 'local-terminal'
       ? {
-          connectionId: activeTab.editorConnectionId ?? activeTab.id,
-          name: activeTab.editorConnectionName ?? activeTab.name,
-          protocol: activeTab.protocol ?? '',
-          host: activeTab.host,
-          username: activeTab.username,
-          status: activeTab.connectionStatus,
+          connectionId: connectionTab.editorConnectionId ?? connectionTab.id,
+          savedConnectionId: connectionTab.originalConnectionId ?? connectionTab.editorConnectionId ?? connectionTab.id,
+          name: connectionTab.editorConnectionName ?? connectionTab.name,
+          protocol: connectionTab.protocol ?? '',
+          host: connectionTab.host,
+          username: connectionTab.username,
+          status: connectionTab.tabType === 'editor' ? editorOwner?.connectionStatus ?? 'disconnected' : connectionTab.connectionStatus,
         }
       : null;
 

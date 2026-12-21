@@ -155,12 +155,24 @@ pub(crate) async fn stage(
             return Ok(StageOutcome::TooLarge { bytes });
         }
         std::fs::create_dir_all(dir)?;
-        let filled = fill(dir, source, source_connection_id, stage_token, entries, &token).await;
+        let filled = fill(
+            dir,
+            source,
+            source_connection_id,
+            stage_token,
+            entries,
+            &token,
+        )
+        .await;
         match filled {
             Ok(bytes) => Ok(StageOutcome::Ready { bytes }),
             Err(e) => {
                 let _ = wipe(dir);
-                Err(if token.is_cancelled() { anyhow!(SUPERSEDED) } else { e })
+                Err(if token.is_cancelled() {
+                    anyhow!(SUPERSEDED)
+                } else {
+                    e
+                })
             }
         }
     }
@@ -301,7 +313,11 @@ mod tests {
                 local: local_name(0, true),
             }],
         };
-        std::fs::write(tmp.path().join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        std::fs::write(
+            tmp.path().join(MANIFEST),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
         assert_eq!(read_manifest(tmp.path()).unwrap(), manifest);
         assert_eq!(manifest.entries[0].local, "0.tar");
     }

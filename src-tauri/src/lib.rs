@@ -1,29 +1,39 @@
-mod desktop_frames;
 #[cfg(test)]
 mod acl_tests;
+mod clipboard_stage;
 mod commands;
+mod config_sync;
 mod connection_manager;
+mod cpu_stats;
+mod cross_copy;
+mod desktop_frames;
 mod desktop_protocol;
 mod desktop_tcp;
+mod folder_transfer;
+mod forwarding;
 mod ftp_client;
+#[cfg(test)]
+mod live_transfer_e2e;
+mod local_pty;
+mod local_shell;
 mod ls_parser;
+mod managed_backup;
+mod managed_keys;
 mod os_detect;
 mod os_keypath;
 mod proxy;
 mod quit_guard;
-mod remote_editor;
 mod rdp;
 mod rdp_keymap;
+mod remote_editor;
 mod sftp_client;
 mod sftp_transfer;
 mod socks_proxy;
 mod ssh;
 mod ssh_config;
 mod sudo_upload;
-mod cross_copy;
-mod clipboard_stage;
-#[cfg(test)]
-mod live_transfer_e2e;
+mod terminal_stream;
+mod update_sources;
 mod vnc_client;
 mod websocket_server;
 mod x11;
@@ -121,7 +131,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
             &MenuItem::with_id(
                 app,
                 "quit_app",
-                &t("menuBar.quit"),
+                t("menuBar.quit"),
                 true,
                 Some("CmdOrCtrl+Q"),
             )?,
@@ -135,13 +145,13 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let file_menu = Submenu::with_id_and_items(
         app,
         "m_file",
-        &t("menuBar.file"),
+        t("menuBar.file"),
         true,
         &[
             &MenuItem::with_id(
                 app,
                 "new_connection",
-                &t("menuBar.newConnection"),
+                t("menuBar.newConnection"),
                 true,
                 None::<&str>,
             )?,
@@ -149,14 +159,14 @@ fn build_app_menu<F: Fn(&str) -> String>(
             &MenuItem::with_id(
                 app,
                 "save_connection",
-                &t("menuBar.saveFile"),
+                t("menuBar.saveFile"),
                 true,
                 None::<&str>,
             )?,
             &MenuItem::with_id(
                 app,
                 "close_connection",
-                &t("menuBar.closeTab"),
+                t("menuBar.closeTab"),
                 true,
                 None::<&str>,
             )?,
@@ -173,7 +183,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let edit_menu = Submenu::with_id_and_items(
         app,
         "m_edit",
-        &t("menuBar.edit"),
+        t("menuBar.edit"),
         true,
         &[
             &PredefinedMenuItem::undo(app, Some(&t("menuBar.undo")))?,
@@ -185,11 +195,11 @@ fn build_app_menu<F: Fn(&str) -> String>(
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::select_all(app, Some(&t("menuBar.selectAll")))?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "find", &t("menuBar.find"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "find", t("menuBar.find"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "clear_screen",
-                &t("menuBar.clearScreen"),
+                t("menuBar.clearScreen"),
                 true,
                 None::<&str>,
             )?,
@@ -200,29 +210,23 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let tools_menu = Submenu::with_id_and_items(
         app,
         "m_tools",
-        &t("menuBar.tools"),
+        t("menuBar.tools"),
         true,
         &[
             &MenuItem::with_id(
                 app,
                 "authenticator",
-                &t("menuBar.authenticator"),
+                t("menuBar.authenticator"),
                 true,
                 None::<&str>,
             )?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(
-                app,
-                "settings",
-                &t("menuBar.options"),
-                true,
-                None::<&str>,
-            )?,
+            &MenuItem::with_id(app, "settings", t("menuBar.options"), true, None::<&str>)?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(
                 app,
                 "check_updates",
-                &t("menuBar.checkForUpdates"),
+                t("menuBar.checkForUpdates"),
                 true,
                 None::<&str>,
             )?,
@@ -233,38 +237,32 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let connection_menu = Submenu::with_id_and_items(
         app,
         "m_connection",
-        &t("menuBar.connection"),
+        t("menuBar.connection"),
         true,
         &[
-            &MenuItem::with_id(
-                app,
-                "new_tab",
-                &t("menuBar.newTab"),
-                true,
-                None::<&str>,
-            )?,
+            &MenuItem::with_id(app, "new_tab", t("menuBar.newTab"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "clone_tab",
-                &t("menuBar.duplicateTab"),
+                t("menuBar.duplicateTab"),
                 true,
                 None::<&str>,
             )?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "next_tab", &t("menuBar.nextTab"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "next_tab", t("menuBar.nextTab"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "prev_tab",
-                &t("menuBar.previousTab"),
+                t("menuBar.previousTab"),
                 true,
                 None::<&str>,
             )?,
             &PredefinedMenuItem::separator(app)?,
-            &MenuItem::with_id(app, "reconnect", &t("menuBar.reconnect"), true, None::<&str>)?,
+            &MenuItem::with_id(app, "reconnect", t("menuBar.reconnect"), true, None::<&str>)?,
             &MenuItem::with_id(
                 app,
                 "disconnect",
-                &t("menuBar.disconnect"),
+                t("menuBar.disconnect"),
                 true,
                 None::<&str>,
             )?,
@@ -275,7 +273,7 @@ fn build_app_menu<F: Fn(&str) -> String>(
     let window_menu = Submenu::with_id_and_items(
         app,
         "m_window",
-        &t("menuBar.window"),
+        t("menuBar.window"),
         true,
         &[
             &PredefinedMenuItem::minimize(app, Some(&t("menuBar.minimize")))?,
@@ -347,6 +345,7 @@ pub fn run() {
 
     // Create connection manager
     let connection_manager = Arc::new(ConnectionManager::new());
+    let local_shells = Arc::new(local_shell::LocalShells::default());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -363,6 +362,7 @@ pub fn run() {
         .plugin(tauri_plugin_positioner::init())
         .setup({
             let connection_manager_clone = connection_manager.clone();
+            let local_shells = local_shells.clone();
             move |app| {
                 // Let the connection manager emit SOCKS proxy list changes
                 connection_manager_clone.set_app_handle(app.handle().clone());
@@ -388,7 +388,7 @@ pub fn run() {
                 // Register native macOS menu and forward item events to the frontend
                 #[cfg(target_os = "macos")]
                 {
-                    match build_app_menu(&app.handle(), default_menu_text) {
+                    match build_app_menu(app.handle(), default_menu_text) {
                         Ok(menu) => {
                             if let Err(e) = app.set_menu(menu) {
                                 tracing::warn!("Failed to set native menu: {}", e);
@@ -407,7 +407,8 @@ pub fn run() {
 
                 // Start WebSocket server for terminal I/O
                 // Try ports 9001-9010 to avoid conflicts with other instances
-                let ws_server = Arc::new(WebSocketServer::new(connection_manager_clone));
+                let ws_server =
+                    Arc::new(WebSocketServer::new(connection_manager_clone, local_shells));
                 tauri::async_runtime::spawn(async move {
                     if let Err(e) = ws_server.start().await {
                         tracing::error!("WebSocket server error: {}", e);
@@ -426,6 +427,7 @@ pub fn run() {
             let _ = app.emit("menu-action", event.id().0.as_str());
         })
         .on_window_event(|window, event| {
+            crate::rdp::clipboard::window_event(window.label(), event);
             #[cfg(target_os = "macos")]
             if let tauri::WindowEvent::Focused(focused) = event {
                 crate::rdp::keyboard_capture::window_focus_changed(window.label(), *focused);
@@ -456,7 +458,9 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let connection_id = connection_id.to_string();
                     tauri::async_runtime::spawn(async move {
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
+                        let state = app
+                            .state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>(
+                            );
                         if let Err(e) = state.stop_desktop_native_render(&connection_id).await {
                             tracing::debug!(
                                 "stop_desktop_native_render for {}: {}",
@@ -474,10 +478,22 @@ pub fn run() {
                     return;
                 }
             }
+            #[cfg(not(target_os = "macos"))]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main"
+                    && window
+                        .state::<Arc<local_shell::LocalShells>>()
+                        .active_count()
+                        > 0
+                {
+                    api.prevent_close();
+                    quit_guard::request_quit(window.app_handle());
+                }
+            }
             // Keep the quit guard's dirty/pending registries free of stale
             // window labels (also resolves a pending quit when the last
             // dirty editor is discarded during quit confirmation).
-            if matches!(event, tauri::WindowEvent::Destroyed { .. }) {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
                 #[cfg(target_os = "macos")]
                 {
                     let label = window.label().to_string();
@@ -516,7 +532,9 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let connection_id = connection_id.to_string();
                     tauri::async_runtime::spawn(async move {
-                        let state = app.state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>();
+                        let state = app
+                            .state::<std::sync::Arc<crate::connection_manager::ConnectionManager>>(
+                            );
                         if let Err(e) = state.stop_desktop_native_render(&connection_id).await {
                             tracing::debug!(
                                 "stop_desktop_native_render for {}: {}",
@@ -529,27 +547,41 @@ pub fn run() {
                         }
                     });
                 }
-
-
             }
         })
+        .manage(local_shells)
         .manage(connection_manager)
         .manage(quit_guard::QuitGuard::default())
         .manage(commands::PendingUpdate::default())
+        .manage(config_sync::SyncService::default())
         .invoke_handler(tauri::generate_handler![
+            config_sync::config_sync_status,
+            config_sync::config_sync_test,
+            config_sync::config_sync_configure,
+            config_sync::config_sync_export_storage,
+            config_sync::config_sync_import_storage,
+            config_sync::config_sync_prepare,
+            config_sync::config_sync_commit,
+            config_sync::config_sync_ack,
+            config_sync::config_sync_stage_apply,
+            config_sync::config_sync_recovery,
+            config_sync::config_sync_finish_apply,
             commands::authorize_local_file,
             commands::ssh_connect,
             commands::preview_ssh_config_import,
             commands::ssh_cancel_connect,
+            commands::ssh_auth_respond,
             commands::ssh_disconnect,
             commands::get_session_health,
             commands::list_detached_sessions,
             commands::has_detached_session,
             commands::close_detached_session,
             commands::ssh_execute_command,
-            commands::ssh_tab_complete,
+            commands::run_monitor_command,
+            commands::cancel_monitor_command,
             commands::get_system_stats,
             commands::list_files,
+            commands::get_remote_home_dir,
             commands::list_connections,
             commands::sftp_download_file,
             commands::sftp_upload_file,
@@ -580,6 +612,10 @@ pub fn run() {
             commands::get_gpu_stats,
             commands::get_websocket_port,
             commands::get_websocket_endpoint,
+            local_shell::local_shell_start,
+            local_shell::local_shell_close,
+            local_shell::terminal_stream_open,
+            local_shell::terminal_stream_close,
             // Standalone SFTP/FTP commands
             commands::sftp_connect,
             commands::sftp_standalone_disconnect,
@@ -590,6 +626,7 @@ pub fn run() {
             commands::download_remote_file,
             commands::download_remote_file_confined,
             commands::upload_remote_file,
+            commands::transfer_directory,
             commands::cancel_transfer,
             commands::delete_remote_item,
             commands::create_remote_directory,
@@ -611,6 +648,8 @@ pub fn run() {
             commands::desktop_disconnect,
             commands::desktop_send_key,
             commands::rdp_set_keyboard_capture,
+            commands::rdp_set_audio_muted,
+            commands::rdp_set_clipboard_active,
             commands::desktop_send_pointer,
             commands::desktop_request_frame,
             commands::desktop_set_clipboard,
@@ -627,8 +666,24 @@ pub fn run() {
             commands::credential_seal,
             commands::credential_open,
             commands::backup_seal,
+            managed_backup::managed_backup_export,
+            managed_backup::managed_backup_stage,
+            managed_backup::managed_backup_commit,
+            managed_backup::managed_backup_recovery,
+            managed_backup::managed_backup_finish,
             commands::backup_open,
             commands::authenticator_codes,
+            commands::custom_font_list,
+            commands::custom_font_migration_complete,
+            commands::custom_font_read,
+            commands::custom_font_store,
+            commands::custom_font_migrate,
+            commands::custom_font_delete,
+            managed_keys::managed_key_list,
+            managed_keys::managed_key_inspect,
+            managed_keys::managed_key_import,
+            managed_keys::managed_key_update,
+            managed_keys::managed_key_delete,
             commands::list_ssh_key_passphrases,
             commands::forget_ssh_key_passphrase,
             // In-app updater (channel endpoints + Homebrew detection)
@@ -636,6 +691,11 @@ pub fn run() {
             commands::updater_check,
             commands::updater_download_and_install,
             // SOCKS proxy (Dynamic port forwarding) commands
+            commands::start_forward,
+            commands::stop_forward,
+            commands::stop_forwards_for_session,
+            commands::list_forwards,
+            commands::get_forward_details,
             commands::start_socks_proxy,
             commands::stop_socks_proxy,
             commands::list_socks_proxies,
@@ -645,11 +705,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| match event {
-            tauri::RunEvent::Exit => {
-                if let Ok(dir) = app.path().app_data_dir() {
-                    let _ = crate::clipboard_stage::wipe(&crate::clipboard_stage::stage_dir(&dir));
-                }
-            }
             // The last window was destroyed. On macOS the app keeps running
             // window-less (Terminal.app / VS Code behaviour: quitting goes
             // through the quit_app menu item / quit_guard). With close-to-
@@ -666,6 +721,14 @@ pub fn run() {
                 api.prevent_exit();
                 #[cfg(not(target_os = "macos"))]
                 let _ = api;
+            }
+            tauri::RunEvent::Exit => {
+                if let Ok(dir) = app.path().app_data_dir() {
+                    let _ = crate::clipboard_stage::wipe(&crate::clipboard_stage::stage_dir(&dir));
+                }
+                crate::rdp::clipboard::shutdown();
+                let shells = app.state::<Arc<local_shell::LocalShells>>();
+                tauri::async_runtime::block_on(shells.shutdown());
             }
             // Dock icon clicked while no window is visible (macOS): the main
             // window usually still exists but hidden (close-to-hide above) —
@@ -684,7 +747,7 @@ pub fn run() {
                     let _ = main.set_focus();
                 } else if let Some(window_config) = app.config().app.windows.first() {
                     let builder = tauri::WebviewWindowBuilder::from_config(app, window_config);
-                    if let Err(e) = builder.map_err(tauri::Error::from).and_then(|b| b.build()) {
+                    if let Err(e) = builder.and_then(|b| b.build()) {
                         tracing::warn!("Failed to recreate main window: {e}");
                     }
                 }

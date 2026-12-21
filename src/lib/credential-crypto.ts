@@ -1,3 +1,4 @@
+import { clearInteractiveCredentials, credentialError, resolveSharedCredentials } from './credential-links';
 import type { SshJumpHost } from './ssh-options';
 import { APP_SETTINGS_STORAGE_KEY } from './keyboard-shortcut-model';
 /**
@@ -107,25 +108,34 @@ export async function sealLegacySecrets(
 /**
  * Decrypt the connect-time secret fields on a connection object in place, so
  * the values can be used to build a connect request. Sealed fields that fail
- * to decrypt are left as-is (the backend auth will fail with a clear error
- * rather than silently sending a wrong password).
+ * to decrypt normally stay sealed. A Mac login fails closed before sending
+ * an unreadable password to the Mac or its proxy.
  */
 export async function openConnectionSecrets(connection: Record<string, unknown>): Promise<void> {
+  clearInteractiveCredentials(connection);
   if (Array.isArray(connection.jumpHosts)) {
     const hops = (connection.jumpHosts as Record<string, unknown>[]).map((h) => ({ ...h }));
     for (const hop of hops) await openConnectionSecrets(hop);
     connection.jumpHosts = hops;
   }
   for (const field of CONNECT_SECRET_FIELDS) {
+    if ((field === 'password' && (connection.credentialId || connection.vncCredentialId))
+      || (field === 'proxyPassword' && connection.proxyCredentialId)
+      || (field === 'tunnelPassword' && connection.tunnelCredentialId)) continue;
     const value = connection[field];
     if (isSealed(value)) {
       try {
         connection[field] = await openSecret(value);
       } catch (error) {
+        if (connection.protocol === 'VNC' && connection.vncAuth === 'macos'
+            && (field === 'password' || field === 'proxyPassword')) {
+          throw credentialError('unavailable');
+        }
         console.error(`[Credential] Failed to decrypt ${field}:`, error);
       }
     }
   }
+  await resolveSharedCredentials(connection, openSecret);
 }
 
 /**
@@ -170,6 +180,14 @@ export async function sealJumpHosts(
       );
       const result = { ...hop };
       for (const field of ['password', 'passphrase'] as const) {
+        if (field === 'password' && hop.credentialId) {
+          delete result.password;
+          continue;
+        }
+        if (field === 'passphrase' && hop.managedKeyId) {
+          delete result.passphrase;
+          continue;
+        }
         const typed = hop[field];
         if (!allowed) result[field] = saved?.[field];
         else if (!typed)

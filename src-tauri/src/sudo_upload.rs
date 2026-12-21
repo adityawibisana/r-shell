@@ -37,12 +37,12 @@ pub(crate) async fn upload_file(
     progress: ProgressCallback<'_>,
     cancel: &CancellationToken,
 ) -> Result<u64> {
-    let denied = match sftp_transfer::upload_file(sessions, local_path, remote_path, progress, cancel)
-        .await
-    {
-        Err(e) if e.downcast_ref::<RemoteCreateDenied>().is_some() => e,
-        other => return other,
-    };
+    let denied =
+        match sftp_transfer::upload_file(sessions, local_path, remote_path, progress, cancel).await
+        {
+            Err(e) if e.downcast_ref::<RemoteCreateDenied>().is_some() => e,
+            other => return other,
+        };
     let session = &sessions[0];
 
     // mktemp creates the file 0600 and owned by the login user, so nobody
@@ -53,8 +53,7 @@ pub(crate) async fn upload_file(
         return Err(denied);
     }
 
-    let uploaded =
-        sftp_transfer::upload_file(sessions, local_path, &temp, progress, cancel).await;
+    let uploaded = sftp_transfer::upload_file(sessions, local_path, &temp, progress, cancel).await;
     let bytes = match uploaded {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -65,7 +64,10 @@ pub(crate) async fn upload_file(
 
     let (code, out) = exec(session, &install_command(&temp, remote_path)).await?;
     if code == 0 {
-        tracing::info!(remote_path, "upload installed with sudo after permission denied");
+        tracing::info!(
+            remote_path,
+            "upload installed with sudo after permission denied"
+        );
         return Ok(bytes);
     }
     Err(sudo_failure(remote_path, &out))
@@ -97,7 +99,10 @@ fn sudo_failure(remote_path: &str, output: &str) -> anyhow::Error {
             remote_path
         )
     } else if output.is_empty() {
-        anyhow!("Permission denied writing '{}', and sudo cp failed.", remote_path)
+        anyhow!(
+            "Permission denied writing '{}', and sudo cp failed.",
+            remote_path
+        )
     } else {
         anyhow!(
             "Permission denied writing '{}', and sudo cp failed: {}",
@@ -113,7 +118,10 @@ pub(crate) fn quote(s: &str) -> String {
 }
 
 /// Run `command` on `session`, returning its exit code and combined output.
-pub(crate) async fn exec(session: &russh::client::Handle<Client>, command: &str) -> Result<(u32, String)> {
+pub(crate) async fn exec(
+    session: &russh::client::Handle<Client>,
+    command: &str,
+) -> Result<(u32, String)> {
     let mut channel = session.channel_open_session().await?;
     channel.exec(true, command).await?;
     let mut output = Vec::new();
@@ -132,12 +140,17 @@ pub(crate) async fn exec(session: &russh::client::Handle<Client>, command: &str)
             }
         }
     };
-    let timed_out = tokio::time::timeout(HELPER_TIMEOUT, exchange).await.is_err();
+    let timed_out = tokio::time::timeout(HELPER_TIMEOUT, exchange)
+        .await
+        .is_err();
     crate::ssh::bounded_channel_close(&channel).await;
     if timed_out {
         return Err(anyhow!("Command timed out: {}", command));
     }
-    Ok((code.unwrap_or(1), String::from_utf8_lossy(&output).into_owned()))
+    Ok((
+        code.unwrap_or(1),
+        String::from_utf8_lossy(&output).into_owned(),
+    ))
 }
 
 #[cfg(test)]

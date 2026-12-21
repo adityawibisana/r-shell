@@ -1,5 +1,5 @@
 use super::passphrase_store::PassphraseAttempt;
-use super::{client, finish_auth, offer_key, public_key_hash_algorithms, Client};
+use super::{client, factor_accepted, offer_key, public_key_hash_algorithms, Client};
 use anyhow::{anyhow, Result};
 use russh::keys::agent::{
     client::{AgentClient, AgentStream},
@@ -13,8 +13,12 @@ use std::time::Duration;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct AuthReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     pub endpoint: String,
     pub key_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_key_id: Option<String>,
     pub passphrase: Option<String>,
     #[serde(default)]
     pub skip: bool,
@@ -55,6 +59,8 @@ pub struct AuthRequired {
     pub attempt_id: String,
     pub endpoint: String,
     pub key_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_key_id: Option<String>,
     pub key_digest: String,
     pub reason: &'static str,
 }
@@ -256,7 +262,7 @@ struct FileIdentity {
     encrypted_text: Option<String>,
 }
 
-fn decode_identity(
+pub(crate) fn decode_identity(
     text: &str,
     passphrase: Option<&str>,
     locked: bool,
@@ -273,7 +279,8 @@ fn decode_identity(
                 passphrase.as_bytes(),
             )
         } else if !locked {
-            openssl::pkey::PKey::private_key_from_pem(text.as_bytes())
+            // Never let a native PEM fallback prompt on the process stdin.
+            openssl::pkey::PKey::private_key_from_pem_passphrase(text.as_bytes(), b"")
         } else {
             return Err(original_error);
         };
@@ -392,31 +399,28 @@ async fn offer_agent_key(
     username: &str,
     key: &PublicKey,
     agent: &mut DynamicAgent,
-    totp_secret: Option<&str>,
-) -> Result<bool> {
+) -> Result<Option<client::AuthResult>> {
     for hash in public_key_hash_algorithms(key.algorithm()) {
         let result = session
             .authenticate_publickey_with(username, key.clone(), *hash, agent)
             .await?;
-        if finish_auth(session, username, result, None, totp_secret).await? {
-            return Ok(true);
+        if factor_accepted(&result) {
+            return Ok(Some(result));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 pub(super) async fn authenticate(
     session: &mut client::Handle<Client>,
     username: &str,
     options: &AutoKeyOptions,
-    totp_secret: Option<&str>,
-) -> Result<()> {
+) -> Result<client::AuthResult> {
     authenticate_with_candidates(
         session,
         username,
         options,
         agent_candidates(options.identity_agent.as_deref()),
-        totp_secret,
     )
     .await
 }
@@ -426,8 +430,7 @@ async fn authenticate_with_candidates(
     username: &str,
     options: &AutoKeyOptions,
     candidates: Result<Vec<String>>,
-    totp_secret: Option<&str>,
-) -> Result<()> {
+) -> Result<client::AuthResult> {
     let paths = options.identity_files.clone().unwrap_or_else(|| {
         dirs::home_dir()
             .map(|home| {
@@ -465,12 +468,10 @@ async fn authenticate_with_candidates(
             }
             for agent in &mut agents {
                 if agent.keys.iter().any(|key| fingerprint(key) == id) {
-                    match offer_agent_key(session, username, public, &mut agent.client, totp_secret).await {
-                        Ok(accepted) => {
+                    match offer_agent_key(session, username, public, &mut agent.client).await {
+                        Ok(Some(result)) => return Ok(result),
+                        Ok(None) => {
                             attempted.insert(id.clone());
-                            if accepted {
-                                return Ok(());
-                            }
                             // The server rejected this identity; another signer
                             // for the same key cannot change that decision.
                             break;
@@ -489,10 +490,11 @@ async fn authenticate_with_candidates(
         file.try_saved_passphrase(options.passphrases.as_ref())
             .await;
         if let Some(key) = file.private.take() {
-            if attempted.insert(fingerprint(key.public_key()))
-                && offer_key(session, username, key, &file.path, totp_secret).await?
-            {
-                return Ok(());
+            if attempted.insert(fingerprint(key.public_key())) {
+                let result = offer_key(session, username, key, &file.path).await?;
+                if factor_accepted(&result) {
+                    return Ok(result);
+                }
             }
         }
     }
@@ -503,9 +505,9 @@ async fn authenticate_with_candidates(
                 if attempted.contains(&id) {
                     continue;
                 }
-                match offer_agent_key(session, username, key, &mut agent.client, totp_secret).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => {
+                match offer_agent_key(session, username, key, &mut agent.client).await {
+                    Ok(Some(result)) => return Ok(result),
+                    Ok(None) => {
                         attempted.insert(id);
                     }
                     // A signer-specific refusal must not suppress the same
@@ -527,6 +529,7 @@ async fn authenticate_with_candidates(
                 attempt_id: options.attempt_id.clone(),
                 endpoint: options.endpoint.clone(),
                 key_path: file.path.clone(),
+                managed_key_id: None,
                 key_digest: file.digest.clone(),
                 reason: if file.wrong_passphrase {
                     "incorrect_passphrase"

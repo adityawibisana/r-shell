@@ -107,7 +107,10 @@ pub(crate) fn code_at(
     }
     let key = decode_base32(secret)?;
     let step = now_secs / period;
-    Ok((hotp_with(algorithm, &key, step, digits)?, (step + 1) * period))
+    Ok((
+        hotp_with(algorithm, &key, step, digits)?,
+        (step + 1) * period,
+    ))
 }
 
 /// Last time step a login used, per secret. Keyed by a hash so the secrets
@@ -190,8 +193,14 @@ mod tests {
             (1_234_567_890, "91819424", "93441116"),
             (20_000_000_000, "77737706", "47863826"),
         ] {
-            assert_eq!(code_at(sha256, Algorithm::Sha256, 8, 30, time).unwrap().0, expected256);
-            assert_eq!(code_at(sha512, Algorithm::Sha512, 8, 30, time).unwrap().0, expected512);
+            assert_eq!(
+                code_at(sha256, Algorithm::Sha256, 8, 30, time).unwrap().0,
+                expected256
+            );
+            assert_eq!(
+                code_at(sha512, Algorithm::Sha512, 8, 30, time).unwrap().0,
+                expected512
+            );
         }
     }
 
@@ -199,7 +208,10 @@ mod tests {
     fn displayed_codes_expire_at_the_end_of_their_step() {
         let (code, expires) = code_at(RFC_SECRET, Algorithm::Sha1, 6, 30, 59).unwrap();
         assert_eq!((code.as_str(), expires), ("287082", 60));
-        assert_eq!(code_at(RFC_SECRET, Algorithm::Sha1, 6, 60, 59).unwrap().1, 60);
+        assert_eq!(
+            code_at(RFC_SECRET, Algorithm::Sha1, 6, 60, 59).unwrap().1,
+            60
+        );
         assert!(code_at(RFC_SECRET, Algorithm::Sha1, 5, 30, 59).is_err());
         assert!(code_at(RFC_SECRET, Algorithm::Sha1, 6, 0, 59).is_err());
     }

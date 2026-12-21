@@ -1,5 +1,14 @@
+import { normalizeWebConnection, rejectWebData, webOrigin, type WebConfig } from './web-connection';
+import { minimumConnectionVersion, validateArchivedVnc } from './connection-format';
+import { credentialError, displayCredentials, stripLinkedSecrets, withCredentialNames } from './credential-links';
+import { removeFolderCredentials } from './folder-credentials';
+import { transferLinks } from './credential-transfer';
 import { mergeSshImport, SshImportError, type SshImportPreview, type ImportSelection } from './ssh-config-import';
 import type { SshExtendedOptions } from '@/lib/ssh-options';
+import type { ForwardRule } from './port-forwarding';
+import { normalizeRdpScalingPreference, type DesktopScalingMode, type RdpScalingPreference } from './desktop-utils';
+import { isStreamProtocol } from './protocol-config';
+import { isMacScreenSharing, validMacCredential } from './vnc-auth';
 /**
  * Connection Storage Management
  * Handles saving, loading, and managing SSH connections with hierarchical organization
@@ -28,6 +37,10 @@ export interface ConnectionData extends SshExtendedOptions {
   port: number;
   username: string;
   protocol: string;
+  /** WEB destinations open outside the native session manager. */
+  web?: WebConfig;
+  serialDevice?: string;
+  baudRate?: number;
   folder?: string; // Path to parent folder (e.g., 'All Connections/Work')
   profileId?: string; // Link to connection profile if created from one
   createdAt: string;
@@ -40,7 +53,7 @@ export interface ConnectionData extends SshExtendedOptions {
   notes?: string;
   // Authentication details
   authMethod?: 'password' | 'publickey' | 'auto' | 'keyboard-interactive' | 'anonymous';
-  password?: string; // Note: In production, this should be encrypted
+  password?: string; // Independent password, sealed at rest. Absent for linked logins.
   privateKeyPath?: string;
   passphrase?: string;
   /** Base32 authenticator secret for servers that ask for a one-time code; sealed at rest. */
@@ -62,14 +75,22 @@ export interface ConnectionData extends SshExtendedOptions {
   tunnelHost?: string;
   tunnelPort?: number;
   tunnelUsername?: string;
-  tunnelAuthMethod?: 'password' | 'publickey';
+  tunnelAuthMethod?: 'password' | 'publickey' | 'keyboard-interactive';
   tunnelPassword?: string;
   tunnelKeyPath?: string;
   tunnelPassphrase?: string;
   // RDP-specific
   domain?: string;
   rdpResolution?: string;
+  rdpScalingMode?: RdpScalingPreference;
+  /** Play remote audio locally. Off unless explicitly enabled. */
+  rdpAudio?: boolean;
+  /** Local opt-in to clipboard sharing with this RDP host. */
+  rdpClipboard?: boolean;
+  /** The most recent toolbar selection in Remember Last Used mode. */
+  rdpLastScalingMode?: DesktopScalingMode;
   // VNC-specific
+  vncAuth?: 'macos';
   vncColorDepth?: string;
   vncPassword?: string;
   // SSH-specific advanced options
@@ -79,6 +100,8 @@ export interface ConnectionData extends SshExtendedOptions {
   serverAliveCountMax?: number;
   /** SSH X11 forwarding options. Absent => X11 disabled. */
   x11?: X11Config;
+  /** Explicit preferences only. Listener state and ownership live in Rust. */
+  forwardRules?: ForwardRule[];
   // Ordering
   sortOrder?: number;
 }
@@ -93,9 +116,18 @@ export interface ConnectionFolder {
 }
 
 export function connectionHasCredentials(data: ConnectionData): boolean {
+  if (data.protocol === 'WEB') return false;
+  if (isStreamProtocol(data.protocol)) return true;
+  if (data.askForPassword && data.authMethod !== 'keyboard-interactive') return false;
   const authMethod = data.authMethod || 'password';
 
-  // Desktop protocols connect without stored credentials.
+  // Before unlocking the vault, an account reference or sealed password
+  // suffices. The desktop request also validates the resolved credentials.
+  if (isMacScreenSharing(data)) {
+    return !!data.credentialId || (validMacCredential(data.username) && !!data.username.trim()
+      && (isSealed(data.password) || validMacCredential(data.password)));
+  }
+  // RDP and standard VNC may connect without stored credentials.
   if (data.protocol === 'RDP' || data.protocol === 'VNC') {
     return true;
   }
@@ -112,11 +144,32 @@ export function connectionHasCredentials(data: ConnectionData): boolean {
   // null in hand-edited or imported records) is unconfigured: connecting would
   // serialize it to null and the backend would reject it outright.
   if (authMethod === 'password') {
-    return data.password != null;
+    return data.password != null || !!data.credentialId;
+  }
+
+  // Keyboard-interactive asks every factor at connect time (a bastion's
+  // password and one-time code), so the record is complete without secrets.
+  if (authMethod === 'keyboard-interactive') {
+    return true;
   }
 
   // Public-key auth can fall back to the user's default SSH key.
   return authMethod === 'publickey' || authMethod === 'auto';
+}
+
+/**
+ * Whether a tab can come back on its own at startup.
+ *
+ * Keyboard-interactive logins are complete credentials-wise, but they need a
+ * one-time code typed by the user, so an unattended restore would sit on a
+ * prompt nobody is looking at. Those tabs restore to a placeholder instead.
+ */
+export function connectionRestoresUnattended(data: ConnectionData): boolean {
+  if (isStreamProtocol(data.protocol)) return true;
+  const interactiveJump = data.jumpHosts
+    ? data.jumpHosts.some(hop => hop.authMethod === 'keyboard-interactive')
+    : data.tunnelEnabled && data.tunnelAuthMethod === 'keyboard-interactive';
+  return connectionHasCredentials(data) && data.authMethod !== 'keyboard-interactive' && !interactiveJump;
 }
 
 const CONNECTIONS_STORAGE_KEY = 'r-shell-connections';
@@ -329,10 +382,121 @@ function stripUnencryptedSecrets(connection: ConnectionData): ConnectionData {
  * before it can reach localStorage. Sealed (encrypted) values pass through.
  */
 function persistConnections(connections: ConnectionData[]): void {
-  writeStoredArray(CONNECTIONS_STORAGE_KEY, connections.map(stripUnencryptedSecrets));
+  writeStoredArray(CONNECTIONS_STORAGE_KEY, connections.map(row => stripUnencryptedSecrets(stripLinkedSecrets(row))));
+  window.dispatchEvent(new Event('rshell-connections-changed'));
+}
+
+/** SSH endpoint and route only. Never retain secrets in session snapshots. */
+export type ForwardRoute = Pick<ConnectionData,
+  'protocol' | 'host' | 'port' | 'username' | 'jumpHosts' |
+  'tunnelEnabled' | 'tunnelHost' | 'tunnelPort' | 'tunnelUsername' |
+  'proxyType' | 'proxyHost' | 'proxyPort' | 'proxyUsername'>;
+
+export function forwardingRouteKey(source: ForwardRoute): string {
+  const hops = source.jumpHosts?.map(hop => [hop.host, hop.port, hop.username])
+    ?? (source.tunnelEnabled ? [[source.tunnelHost, source.tunnelPort ?? 22, source.tunnelUsername]] : []);
+  const proxy = source.proxyType && source.proxyType !== 'none'
+    ? [source.proxyType, source.proxyHost, source.proxyPort, source.proxyUsername || ''] : null;
+  return JSON.stringify([source.protocol, source.host, source.port || 22, source.username, hops, proxy]);
+}
+
+/** Resolve saved snapshots only. A live session must keep the identities
+ * actually used for its handshake, even if a credential changes meanwhile. */
+export function savedForwardingRoute(row: ConnectionData): ConnectionData | undefined {
+  const ids = [row.credentialId, row.proxyCredentialId, row.tunnelCredentialId,
+    ...(row.jumpHosts ?? []).map(hop => hop.credentialId)].filter(id => id !== undefined);
+  if (!ids.length) return row;
+  const credentials = displayCredentials();
+  // A missing account (including a corrupt vault) must never fall back to
+  // the display name on the connection when authorizing a listener.
+  if (ids.some(id => !credentials.find(entry => entry.id === id)?.username)) return undefined;
+  return withCredentialNames(row, credentials);
+}
+
+function sameForwardingRoute(previous: ConnectionData, next: ConnectionData): boolean {
+  const before = savedForwardingRoute(previous);
+  const after = savedForwardingRoute(next);
+  return !!before && !!after && forwardingRouteKey(before) === forwardingRouteKey(after);
+}
+
+// Stored JSON is untyped. Project only definition fields, and never coerce a
+// string such as "false" to an instruction to start a listener.
+function readForwardRules(value: unknown): ForwardRule[] {
+  if (!Array.isArray(value)) return [];
+  const rules: ForwardRule[] = [];
+  const seen = new Set<string>();
+  const port = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 65535;
+  for (const item of value as unknown[]) {
+    if (!item || typeof item !== 'object') continue;
+    const { ruleId, kind, name, bindAddress, bindPort, targetHost, targetPort, startOnConnect } = item as Partial<ForwardRule>;
+    if (typeof ruleId !== 'string' || !ruleId || seen.has(ruleId) ||
+        typeof name !== 'string' || typeof bindAddress !== 'string' || !bindAddress || !port(bindPort) ||
+        (kind !== 'local' && kind !== 'remote' && kind !== 'dynamic')) continue;
+    const rule: ForwardRule = { ruleId, name, kind, bindAddress, bindPort, startOnConnect: startOnConnect === true };
+    if (kind !== 'dynamic') {
+      if (typeof targetHost !== 'string' || !targetHost || !port(targetPort)) continue;
+      rule.targetHost = targetHost;
+      rule.targetPort = targetPort;
+    }
+    seen.add(ruleId);
+    rules.push(rule);
+  }
+  return rules;
+}
+
+type ConnectionArchive = { connections: ConnectionData[]; folders?: ConnectionFolder[] };
+
+function checkedConnection(row: ConnectionData, version = 5): ConnectionData {
+  validateArchivedVnc(row, version);
+  if (row.protocol === 'WEB') return normalizeWebConnection(row);
+  rejectWebData(row);
+  return row;
+}
+
+// Older importers accept any top-level connections array. Wrap records
+// whose destinations or preferences they cannot safely interpret.
+export function serializeConnections(payload: ConnectionArchive): string {
+  const connections = payload.connections.map(row => {
+    const { rdpClipboard: _clipboard, ...checked } = checkedConnection(row);
+    if (checked.protocol === 'WEB') delete checked.lastConnected;
+    return checked;
+  });
+  const data = { ...payload, connections };
+  const version = connections.reduce((max, row) => Math.max(max, minimumConnectionVersion(row)), 1);
+  return JSON.stringify(version > 1
+    ? { kind: 'r-shell-connections', version, configuration: data } : data, null, 2);
+}
+
+function parseConnections(json: string): ConnectionArchive {
+  const bundle = JSON.parse(json) as Partial<ConnectionArchive> & {
+    kind?: string; version?: number; configuration?: ConnectionArchive;
+  };
+  const current = bundle?.kind === 'r-shell-connections' && (bundle.version === 4 || bundle.version === 5)
+    && !('connections' in bundle);
+  const payload = current ? bundle.configuration : bundle;
+  if (!Array.isArray(payload?.connections) || (!current && (
+    bundle.kind !== undefined || bundle.version !== undefined || payload.connections.some(c => c.protocol === 'WEB')
+  ))) throw new Error('Invalid connection archive');
+  return { ...payload, connections: payload.connections.map(row => checkedConnection(row, bundle.version ?? 1)) };
 }
 
 export class ConnectionStorageManager {
+  static applyCredentialBindings(updates: ConnectionData[]): void {
+    const rows = this.getConnections();
+    for (const update of updates) {
+      const index = rows.findIndex(c => c.id === update.id);
+      if (index < 0) throw credentialError('stale');
+      const previous = rows[index];
+      if (previous.forwardRules && !sameForwardingRoute(previous, update)) {
+        update.forwardRules = previous.forwardRules.map(rule => ({ ...rule, startOnConnect: false }));
+      } else {
+        update.forwardRules = previous.forwardRules;
+      }
+      rows[index] = update;
+    }
+    persistConnections(rows);
+  }
+
   static importSshConfig(preview: SshImportPreview, selections: ImportSelection[], folder: string): number {
     const connections = this.getConnections();
     const folders = this.getFolders();
@@ -422,7 +586,17 @@ export class ConnectionStorageManager {
    * Get all saved connections
    */
   static getConnections(): ConnectionData[] {
-    return readStoredArray<ConnectionData>(CONNECTIONS_STORAGE_KEY, 'Saved connections');
+    const connections = readStoredArray<ConnectionData>(CONNECTIONS_STORAGE_KEY, 'Saved connections');
+    for (const connection of connections) {
+      if (connection?.protocol === 'WEB') {
+        // An invalid entry stays visible for repair, but cannot be launched.
+        try { Object.assign(connection, normalizeWebConnection(connection)); }
+        catch { connection.host = ''; connection.port = 0; }
+      } else if (connection?.forwardRules !== undefined) {
+        connection.forwardRules = readForwardRules(connection.forwardRules);
+      }
+    }
+    return connections;
   }
 
   /**
@@ -470,10 +644,15 @@ export class ConnectionStorageManager {
       folder: connection.folder || 'All Connections',
     };
 
-    connections.push(newConnection);
+    const saved = checkedConnection(newConnection);
+    if (saved.protocol === 'WEB') {
+      if (getStorageCorruption().connections) throw new Error('Cannot write saved connections');
+      delete saved.lastConnected;
+    }
+    connections.push(saved);
     persistConnections(connections);
 
-    return newConnection;
+    return saved;
   }
 
   /**
@@ -483,8 +662,11 @@ export class ConnectionStorageManager {
   static saveConnectionWithId(id: string, connection: Omit<ConnectionData, 'id' | 'createdAt'>): ConnectionData {
     const connections = this.getConnections();
 
-    // Check if connection with this ID already exists
+    // This method is reserved for sessions that have already connected.
     const existingIndex = connections.findIndex(c => c.id === id);
+    if (connection.protocol === 'WEB' || connection.web !== undefined || connections[existingIndex]?.protocol === 'WEB') {
+      throw new Error('Web entries cannot own a session');
+    }
 
     const newConnection: ConnectionData = {
       ...connection,
@@ -516,13 +698,35 @@ export class ConnectionStorageManager {
 
     if (index === -1) return null;
 
-    connections[index] = {
-      ...connections[index],
-      ...updates,
-    };
+    const previous = connections[index];
+    const next = checkedConnection({ ...previous, ...updates });
+    if ((previous.protocol === 'WEB') !== (next.protocol === 'WEB')) {
+      throw new Error('Cannot convert a session to or from a web entry');
+    }
+    if (previous.web?.url !== next.web?.url) delete next.lastConnected;
+    // A new SSH route must not inherit permission to open listeners for
+    // the previous target, including during a save-and-reconnect.
+    if (previous.forwardRules?.length && next.forwardRules && !sameForwardingRoute(previous, next)) {
+      const inherited = new Set(previous.forwardRules.map(rule => rule.ruleId));
+      next.forwardRules = next.forwardRules.map(rule => inherited.has(rule.ruleId) ? { ...rule, startOnConnect: false } : rule);
+    }
+    connections[index] = next;
 
     persistConnections(connections);
     return connections[index];
+  }
+
+  static rememberRdpScalingMode(id: string, mode: DesktopScalingMode): void {
+    const connections = this.getConnections();
+    const connection = connections.find(item => item.id === id);
+    if (
+      connection?.protocol !== 'RDP' ||
+      normalizeRdpScalingPreference(connection.rdpScalingMode) !== 'remember' ||
+      connection.rdpLastScalingMode === mode
+    ) return;
+
+    connection.rdpLastScalingMode = mode;
+    persistConnections(connections);
   }
 
   /**
@@ -640,12 +844,12 @@ export class ConnectionStorageManager {
   }
 
   /**
-   * Move a folder (with all subfolders and nested connections) to a new parent.
+   * Move or rename a folder, preserving the IDs that own local defaults.
    * @param folderPath - Current full path of the folder to move
    * @param newParentPath - New parent folder path (undefined = root level)
    * @returns true if the move succeeded
    */
-  static moveFolderRecursive(folderPath: string, newParentPath: string | undefined): boolean {
+  static moveFolderRecursive(folderPath: string, newParentPath: string | undefined, newName?: string): boolean {
     // Cannot move root folder
     if (folderPath === 'All Connections') return false;
 
@@ -660,14 +864,17 @@ export class ConnectionStorageManager {
     const folder = folders.find(f => f.path === folderPath);
     if (!folder) return false;
 
-    const newPath = newParentPath ? `${newParentPath}/${folder.name}` : folder.name;
-
-    // No-op if already in the target parent
-    if (folder.parentPath === newParentPath) return true;
+    const name = newName?.trim() ?? folder.name;
+    if (!name || name.includes('/')) return false;
+    const newPath = newParentPath ? `${newParentPath}/${name}` : name;
+    if (newPath === folderPath) return true;
+    // Never merge two folders and their different local credential choices.
+    if (folders.some(f => f.path === newPath)) return false;
 
     // Rewrite paths for all subfolders
     for (const f of folders) {
       if (f.path === folderPath) {
+        f.name = name;
         f.path = newPath;
         f.parentPath = newParentPath;
       } else if (f.path.startsWith(folderPath + '/')) {
@@ -756,6 +963,8 @@ export class ConnectionStorageManager {
     if (filteredFolders.length === folders.length) return false;
 
     writeStoredArray(FOLDERS_STORAGE_KEY, filteredFolders);
+    const keptIds = new Set(filteredFolders.map(f => f.id));
+    removeFolderCredentials(folders.filter(f => !keptIds.has(f.id)).map(f => f.id));
     persistConnections(filteredConnections);
 
     return true;
@@ -796,7 +1005,8 @@ export class ConnectionStorageManager {
    */
   static buildConnectionTree(activeConnections: Set<string> = new Set()): ConnectionTreeNode[] {
     const folders = this.getFolders();
-    const connections = this.getConnections();
+    const credentials = displayCredentials();
+    const connections = this.getConnections().map(c => withCredentialNames(c, credentials));
 
     const bySortOrder = <T extends { sortOrder?: number }>(items: T[]): T[] =>
       [...items].sort((a, b) => (a.sortOrder ?? Infinity) - (b.sortOrder ?? Infinity));
@@ -823,7 +1033,9 @@ export class ConnectionStorageManager {
                 name: c.name,
                 type: 'connection' as const,
                 protocol: c.protocol,
-                host: c.host,
+                webOrigin: webOrigin(c),
+                host: c.protocol === 'Serial' ? c.serialDevice ?? c.host : c.host,
+                baudRate: c.baudRate,
                 username: c.username,
                 port: c.port,
                 profileId: c.profileId,
@@ -857,6 +1069,7 @@ export class ConnectionStorageManager {
    * Get recent connections (sorted by lastConnected)
    */
   static getRecentConnections(limit: number = 10): ConnectionData[] {
+    const credentials = displayCredentials();
     const connections = this.getConnections();
     return connections
       .filter(c => c.lastConnected)
@@ -865,16 +1078,20 @@ export class ConnectionStorageManager {
         const dateB = b.lastConnected ? new Date(b.lastConnected).getTime() : 0;
         return dateB - dateA;
       })
-      .slice(0, limit);
+      .slice(0, limit)
+      .map(c => withCredentialNames(c, credentials));
   }
 
   /**
    * Export connections as JSON
    */
   static exportConnections(): string {
-    const connections = this.getConnections();
+    const credentials = displayCredentials();
+    const connections = this.getConnections().map(connection =>
+      connection.protocol === 'WEB' ? connection : transferLinks(withoutSecrets(withCredentialNames(connection, credentials)))
+    );
     const folders = this.getFolders();
-    return JSON.stringify({ connections: connections.map(withoutSecrets), folders }, null, 2);
+    return serializeConnections({ connections, folders });
   }
 
   /**
@@ -885,6 +1102,7 @@ export class ConnectionStorageManager {
     json: string,
     merge: boolean = false,
     locallySealedCredentials?: ReadonlyMap<string, ConnectionSecrets>,
+    importedCredentialIds?: ReadonlyMap<string, string>,
   ): number {
     try {
       // Read before writing: this detects a corrupt store and gives merge its
@@ -898,14 +1116,7 @@ export class ConnectionStorageManager {
         );
       }
 
-      const imported = JSON.parse(json) as {
-        connections: ConnectionData[];
-        folders?: ConnectionFolder[];
-      };
-
-      if (!imported.connections || !Array.isArray(imported.connections)) {
-        throw new Error('Invalid JSON format');
-      }
+      const imported = parseConnections(json);
 
       const connections = merge ? [...existingConnections] : [];
       const folders = merge ? [...existingFolders] : [];
@@ -925,7 +1136,20 @@ export class ConnectionStorageManager {
 
       // Import connections with new IDs
       imported.connections.forEach(connection => {
-        const importedConnection = withoutSecrets(connection);
+        if (connection.protocol === 'WEB') {
+          if (locallySealedCredentials?.has(connection.id)) throw new Error('Unexpected web credentials');
+          const { lastConnected: _last, ...entry } = connection;
+          connections.push({ ...entry, folder: entry.folder || 'All Connections', id: crypto.randomUUID(), createdAt: new Date().toISOString() });
+          return;
+        }
+        const importedConnection = transferLinks(withoutSecrets(connection), importedCredentialIds);
+        // A backup may describe a listener but cannot authorize it on this machine.
+        if (importedConnection.forwardRules !== undefined) {
+          importedConnection.forwardRules = readForwardRules(importedConnection.forwardRules)
+            .map(rule => ({ ...rule, startOnConnect: false }));
+        }
+        // A connection file cannot grant access to this device's clipboard.
+        delete importedConnection.rdpClipboard;
         const localSecrets = locallySealedCredentials?.get(connection.id);
         for (const field of SECRET_FIELDS) {
           const value = localSecrets?.[field];
@@ -977,8 +1201,10 @@ export interface ConnectionTreeNode {
   type: 'folder' | 'connection';
   path?: string;
   protocol?: string;
+  webOrigin?: string;
   host?: string;
   port?: number;
+  baudRate?: number;
   username?: string;
   profileId?: string;
   lastConnected?: string;

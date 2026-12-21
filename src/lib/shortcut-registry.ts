@@ -6,11 +6,11 @@ import {
 } from './keyboard-shortcut-model';
 
 export type ShortcutCommandId =
-  | 'newSession' | 'closeSession' | 'nextTab' | 'previousTab' | 'moveTabLeft' | 'moveTabRight'
+  | 'newSession' | 'newLocalTerminal' | 'closeSession' | 'nextTab' | 'previousTab' | 'moveTabLeft' | 'moveTabRight'
   | 'toggleLeftSidebar' | 'toggleBottomPanel' | 'toggleRightSidebar' | 'toggleZenMode'
   | 'splitRight' | 'splitDown' | 'openSettings' | 'duplicateSession' | 'reconnect'
   | 'saveFile' | 'findInEditor' | 'replaceInEditor' | 'goToLine'
-  | 'findInTerminal' | 'clearTerminal' | 'detachSession' | 'filterFiles' | 'refreshFiles' | 'transferFiles' | 'syncFiles'
+  | 'findInTerminal' | 'clearTerminal' | 'detachSession' | 'filterFiles' | 'refreshFiles' | 'transferFiles' | 'syncFiles' | 'switchFilePane'
   | `focusGroup${1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9}`;
 export type ShortcutCategory = 'tabs' | 'layout' | 'split' | 'app' | 'editor' | 'terminal' | 'files';
 
@@ -34,6 +34,7 @@ const define = (id: ShortcutCommandId, chord: string, category: ShortcutCategory
 /** Commands, scopes and keys have one owner; the runtime and all labels read it. */
 export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
   define('newSession', 'Mod+N', 'tabs', NAVIGATION, { terminalAlternative: 'Mod+Shift+N' }),
+  define('newLocalTerminal', 'Mod+Shift+T', 'tabs', WORKSPACE),
   define('closeSession', 'Mod+W', 'tabs', NAVIGATION, { terminalAlternative: 'Mod+Shift+W' }),
   define('nextTab', 'Ctrl+Tab', 'tabs', NAVIGATION, { repeat: true }),
   define('previousTab', 'Ctrl+Shift+Tab', 'tabs', NAVIGATION, { repeat: true }),
@@ -56,6 +57,7 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutDefinition[] = [
   define('clearTerminal', 'Mod+Shift+K', 'terminal', ['terminal'], { macDefault: 'Mod+K' }),
   define('detachSession', 'Mod+Shift+H', 'terminal', ['terminal']),
   define('filterFiles', 'Mod+F', 'files', ['files', 'input']),
+  define('switchFilePane', 'F6', 'files', ['files', 'input']),
   define('refreshFiles', 'F5', 'files', ['files']),
   define('transferFiles', 'Mod+Enter', 'files', ['files']),
   define('syncFiles', 'Mod+Shift+S', 'files', ['files']),

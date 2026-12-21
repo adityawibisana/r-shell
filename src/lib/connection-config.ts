@@ -19,6 +19,8 @@ export function toConnectionConfig(data: ConnectionData): ConnectionConfig {
     id: data.id,
     name: data.name,
     protocol: data.protocol as ConnectionConfig['protocol'],
+    serialDevice: data.serialDevice,
+    baudRate: data.baudRate,
     host: data.host,
     port: data.port,
     username: data.username,
@@ -33,6 +35,11 @@ export function toConnectionConfig(data: ConnectionData): ConnectionConfig {
     ftpsVerifyCert: data.ftpsVerifyCert,
     domain: data.domain,
     rdpResolution: data.rdpResolution as ConnectionConfig['rdpResolution'],
+    rdpScalingMode: data.rdpScalingMode,
+    rdpAudio: data.rdpAudio,
+    rdpClipboard: data.rdpClipboard,
+    rdpLastScalingMode: data.rdpLastScalingMode,
+    vncAuth: data.vncAuth,
     vncColorDepth: data.vncColorDepth as ConnectionConfig['vncColorDepth'],
     proxyType: data.proxyType ?? 'none',
     proxyHost: data.proxyHost,
@@ -52,5 +59,6 @@ export function toConnectionConfig(data: ConnectionData): ConnectionConfig {
     keepAliveInterval: data.keepAliveInterval,
     serverAliveCountMax: data.serverAliveCountMax,
     x11: data.x11,
+    forwardRules: data.forwardRules,
   };
 }

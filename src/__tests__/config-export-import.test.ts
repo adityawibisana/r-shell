@@ -54,6 +54,10 @@ vi.mock('@tauri-apps/plugin-fs', () => ({
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 const LANGUAGE_KEY = 'r-shell-language';
+const web = {
+  name: 'Proxmox VE', protocol: 'WEB', host: 'pve.lan', port: 8006, username: '',
+  web: { url: 'https://pve.lan:8006/ui?view=nodes#cluster', route: { kind: 'direct' } },
+} as const;
 
 /** Seed localStorage with sample data so export has something to bundle. */
 function seedLocalStorage(): void {
@@ -292,6 +296,184 @@ describe('exportAllConfig', () => {
 
     const { exportAllConfig } = await import('../lib/config-export-import');
     await expect(exportAllConfig()).rejects.toThrow('disk full');
+  });
+});
+
+describe('versioned connection backups', () => {
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    mockSave.mockResolvedValue('/tmp/config.json');
+    mockOpen.mockResolvedValue('/tmp/config.json');
+    mockWriteTextFile.mockResolvedValue(undefined);
+  });
+
+  const serial = { protocol: 'Serial', host: 'COM4', port: 0, username: '' };
+  const rdp = { protocol: 'RDP', host: 'desktop.test', port: 3389, username: 'ops' };
+
+  it('keeps RDP without audio in the original formats and omits clipboard consent', async () => {
+    const { exportAllConfig } = await import('../lib/config-export-import');
+    ConnectionStorageManager.saveConnection({ name: 'Target', ...rdp, rdpClipboard: true });
+    await exportAllConfig();
+    const full = JSON.parse(mockWriteTextFile.mock.calls[0][1]);
+    expect(full.version).toBe(1);
+    expect(full.data.connections.connections.at(-1)).not.toHaveProperty('rdpClipboard');
+    expect(JSON.parse(ConnectionStorageManager.exportConnections())).toEqual(full.data.connections);
+  });
+
+  it('still imports connections-only files written before the format change', () => {
+    const saved = ConnectionStorageManager.saveConnection({ name: 'Console', ...serial });
+    localStorage.clear();
+    expect(ConnectionStorageManager.importConnections(JSON.stringify({ connections: [saved] }))).toBe(1);
+    expect(ConnectionStorageManager.getConnections()[0]).toMatchObject(serial);
+  });
+
+  it.each([
+    serial, { ...serial, serialDevice: 'COM4', baudRate: 115200 },
+    { ...rdp, rdpAudio: true }, { ...rdp, rdpAudio: false },
+  ])('protects mixed full and connections-only archives with the v4 envelope (%#)', async fields => {
+    const { exportAllConfig, importAllConfig } = await import('../lib/config-export-import');
+    ConnectionStorageManager.saveConnection({ name: 'Target', ...fields });
+    await exportAllConfig();
+    const raw = mockWriteTextFile.mock.calls[0][1];
+    const full = JSON.parse(raw);
+    expect(full).toMatchObject({ version: 4, kind: 'r-shell-config' });
+    expect(full).not.toHaveProperty('data');
+    const standalone = ConnectionStorageManager.exportConnections();
+    expect(JSON.parse(standalone)).toEqual({ version: 4, kind: 'r-shell-connections', configuration: full.configuration.connections });
+
+    localStorage.clear();
+    expect(ConnectionStorageManager.importConnections(standalone)).toBe(3);
+    expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(fields);
+    localStorage.clear();
+    mockReadTextFile.mockResolvedValue(raw);
+    expect(await importAllConfig()).toMatchObject({ connections: 3, profiles: 1 });
+    expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(fields);
+  });
+
+  it('keeps classic VNC on v1 and protects a mixed Mac and Web archive with v5', async () => {
+    const { exportAllConfig, importAllConfig } = await import('../lib/config-export-import');
+    const vnc = { name: 'Desktop', protocol: 'VNC', host: 'mac.test', username: 'user', port: 5900 };
+    ConnectionStorageManager.saveConnection(vnc);
+    await exportAllConfig();
+    expect(JSON.parse(mockWriteTextFile.mock.calls[0][1]).version).toBe(1);
+    expect(JSON.parse(ConnectionStorageManager.exportConnections())).not.toHaveProperty('version');
+    ConnectionStorageManager.saveConnection(web);
+    const mac = { ...vnc, name: 'Mac', vncAuth: 'macos', askForPassword: true } as const;
+    ConnectionStorageManager.saveConnection(mac);
+    await exportAllConfig();
+    const raw = mockWriteTextFile.mock.calls[1][1];
+    const full = JSON.parse(raw);
+    expect(full).toMatchObject({ version: 5, kind: 'r-shell-config' });
+    const standalone = ConnectionStorageManager.exportConnections();
+    expect(JSON.parse(standalone)).toEqual({ version: 5, kind: 'r-shell-connections', configuration: full.configuration.connections });
+    localStorage.clear();
+    expect(ConnectionStorageManager.importConnections(standalone)).toBe(5);
+    expect(ConnectionStorageManager.getConnections().at(-1)).toMatchObject(mac);
+    localStorage.clear();
+    mockReadTextFile.mockResolvedValue(raw);
+    expect(await importAllConfig()).toMatchObject({ connections: 5 });
+    expect(ConnectionStorageManager.getConnections().slice(-2)).toMatchObject([web, mac]);
+  });
+
+  it.each([1, 2, 3, 4])('rejects Mac authentication under a v%i envelope before staging changes', async version => {
+    const { importAllConfig } = await import('../lib/config-export-import');
+    const connection = { name: 'Mac', protocol: 'VNC', host: 'mac.test', username: 'user', port: 5900, vncAuth: 'macos' };
+    const connections = { connections: [connection], folders: [] };
+    const data = { connections };
+    const before = { ...localStorage };
+    mockReadTextFile.mockResolvedValue(JSON.stringify(version === 1 ? { version, data }
+      : { version, kind: 'r-shell-config', configuration: data }));
+    await expect(importAllConfig()).rejects.toThrow();
+    const standalone = version === 1 ? connections : { version, kind: 'r-shell-connections', configuration: connections };
+    expect(() => ConnectionStorageManager.importConnections(JSON.stringify(standalone))).toThrow();
+    expect({ ...localStorage }).toEqual(before);
+    expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+  });
+
+  it('selects v4 for a profile carrying an explicit audio preference', async () => {
+    const { exportAllConfig } = await import('../lib/config-export-import');
+    const profile = { ...ConnectionProfileManager.getProfiles()[0], rdpAudio: false };
+    localStorage.setItem('r-shell-connection-profiles', JSON.stringify([profile]));
+    await exportAllConfig();
+    expect(JSON.parse(mockWriteTextFile.mock.calls[0][1])).toMatchObject({
+      version: 4, configuration: { profiles: [{ rdpAudio: false }] },
+    });
+  });
+
+  it.each([1, 2, 3])('still reads Serial and RDP audio from pre-release v%i backups', async version => {
+    const { importAllConfig } = await import('../lib/config-export-import');
+    const rows = [serial, { ...rdp, rdpAudio: false }].map(row => ({
+      ...row, name: row.protocol, id: row.protocol, createdAt: '2026-01-02',
+    }));
+    const data = { connections: { connections: rows, folders: [] } };
+    const header = { version, appVersion: 'fixture', exportedAt: '2026-01-02' };
+    mockReadTextFile.mockResolvedValue(JSON.stringify(version === 1 ? { ...header, data }
+      : { ...header, kind: 'r-shell-config', configuration: data }));
+    expect(await importAllConfig()).toMatchObject({ connections: 2 });
+    expect(ConnectionStorageManager.getConnections()).toMatchObject([serial, { ...rdp, rdpAudio: false }]);
+  });
+
+  it('round-trips a mixed configuration in the v4 envelope under a fresh connection ID', async () => {
+    const { exportAllConfig, importAllConfig } = await import('../lib/config-export-import');
+    const saved = ConnectionStorageManager.saveConnection({ ...web, favorite: true });
+    ConnectionStorageManager.updateLastConnected(saved.id);
+    await exportAllConfig();
+    const raw = mockWriteTextFile.mock.calls[0][1];
+    const disk = JSON.parse(raw);
+    expect(disk).toMatchObject({ version: 4, kind: 'r-shell-config' });
+    expect(disk).not.toHaveProperty('data');
+    expect(disk.configuration.connections.connections.at(-1)).toMatchObject(web);
+    expect(disk.configuration.connections.connections.at(-1)).not.toHaveProperty('lastConnected');
+    expect(disk.configuration.credentials).toBeUndefined();
+
+    localStorage.clear();
+    mockReadTextFile.mockResolvedValue(raw);
+    expect(await importAllConfig()).toMatchObject({ connections: 3, profiles: 1, credentials: 0 });
+    const restored = ConnectionStorageManager.getConnections().find(c => c.protocol === 'WEB')!;
+    expect(restored).toMatchObject({ ...web, favorite: true });
+    expect(restored.id).not.toEqual(saved.id);
+    expect(mockInvoke).toHaveBeenCalledWith('managed_backup_commit', expect.anything());
+  });
+
+  it.each([1, 2, 3, 6])('rejects Web connections in a v%i file before writing anything', async (version) => {
+    const { pickConfigBundle, applyConfigBundle } = await import('../lib/config-export-import');
+    const data = { connections: { connections: [{ ...web, id: 'w', createdAt: '2026-01-02' }], folders: [] } };
+    const header = { version, appVersion: 'fixture', exportedAt: '2026-01-02' };
+    mockReadTextFile.mockResolvedValue(JSON.stringify(version === 1 ? { ...header, data }
+      : { ...header, kind: 'r-shell-config', configuration: data }));
+    const before = { ...localStorage };
+    await expect(pickConfigBundle()).rejects.toThrow();
+    await expect(applyConfigBundle({ ...header, data })).rejects.toThrow();
+    expect({ ...localStorage }).toEqual(before);
+    expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+  });
+
+  it.each([
+    { ...web, web: { ...web.web, url: 'file:///tmp/not-a-website' } },
+    { ...web, web: { ...web.web, route: { kind: 'ssh' } } },
+    { ...web, password: 'must never be imported' },
+    { ...web, credentialId: 'local-id' },
+    { ...web, protocol: 'SSH' },
+    { protocol: 'SSH', jumpHosts: [web] },
+  ])('rejects invalid Web metadata before staging any stores (%#)', async (connection) => {
+    const { importAllConfig } = await import('../lib/config-export-import');
+    mockReadTextFile.mockResolvedValue(JSON.stringify({
+      version: 4, kind: 'r-shell-config', configuration: {
+        language: 'pl', connections: { connections: [{ ...connection, id: 'w', createdAt: '2026-01-02' }], folders: [] },
+      },
+    }));
+    const before = { ...localStorage };
+    await expect(importAllConfig()).rejects.toThrow();
+    expect({ ...localStorage }).toEqual(before);
+    expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+  });
+
+  it('never treats a profile as a Web connection', async () => {
+    const { pickConfigBundle } = await import('../lib/config-export-import');
+    mockReadTextFile.mockResolvedValue(JSON.stringify({
+      version: 4, kind: 'r-shell-config', configuration: { profiles: [web] },
+    }));
+    await expect(pickConfigBundle()).rejects.toThrow();
   });
 });
 
@@ -715,6 +897,179 @@ describe('credentials block', () => {
     seedSealedConnection();
   });
 
+  describe('shared credential archives', () => {
+    const store = 'r-shell-shared-credentials';
+    const entry = { id: 'live-id', name: 'Fleet login', domain: 'corp', username: 'ops', updatedAt: '2026-01-02',
+      notes: 'Only in encrypted block', password: sealedPassword };
+    beforeEach(() => {
+      localStorage.setItem(store, JSON.stringify([entry]));
+      const target = { ...ConnectionStorageManager.getConnections()[0], id: 'one', name: 'Shared target',
+        authMethod: 'password', credentialId: entry.id, proxyCredentialId: entry.id, sudoCredentialId: entry.id,
+        jumpHosts: [{ host: 'jump', port: 22, username: 'ops', authMethod: 'password', credentialId: entry.id }] };
+      localStorage.setItem('r-shell-connections', JSON.stringify([target, { ...target, id: 'two' }]));
+      localStorage.setItem('r-shell-connection-profiles', JSON.stringify([{ ...target, id: 'p' }]));
+      mockOpen.mockResolvedValue('/tmp/config.json');
+    });
+
+    it('keeps plain exports and skipped imports free of usable links and asks for missing credentials', async () => {
+      const plain = await exportWithPassphrase();
+      for (const secret of [entry.id, entry.notes, entry.name, entry.password]) expect(plain).not.toContain(secret);
+      expect(JSON.parse(plain).configuration.connections.connections[0]).toMatchObject({
+        askForPassword: true, proxyCredentialId: '?', jumpHosts: [{ credentialId: '?' }],
+      });
+      mockWriteTextFile.mockClear();
+      const protectedFile = await exportWithPassphrase('test');
+      mockReadTextFile.mockResolvedValue(protectedFile);
+      const { importAllConfig } = await import('../lib/config-export-import');
+      await importAllConfig(false);
+      const result = ConnectionStorageManager.getConnections()[0];
+      expect(result).toMatchObject({ askForPassword: true, proxyCredentialId: '?' });
+      expect(result.credentialId).toBeUndefined();
+      expect(result.sudoCredentialId).toBeUndefined();
+      expect(JSON.parse(localStorage.getItem(store)!)).toEqual([entry]);
+      expect(ConnectionProfileManager.getProfiles()[0].credentialId).toBeUndefined();
+    });
+
+    it('exports current linked usernames and RDP domains without opening or copying secrets', async () => {
+      const [target] = ConnectionStorageManager.getConnections();
+      localStorage.setItem('r-shell-connections', JSON.stringify([
+        { ...target, protocol: 'RDP', domain: 'old-domain', username: 'old-login', rdpClipboard: true },
+        { ...target, id: 'ssh', tunnelCredentialId: entry.id, tunnelUsername: 'old-tunnel' },
+      ]));
+      localStorage.setItem(store, JSON.stringify([{ ...entry, username: 'current-login', domain: 'new-domain' }]));
+      const plain = await exportWithPassphrase();
+      const connections = ConnectionStorageManager.exportConnections();
+      const profiles = ConnectionProfileManager.exportProfiles();
+      for (const file of [plain, connections, profiles]) {
+        for (const secret of [entry.id, entry.name, entry.notes, entry.password, 'hunter2', 'v1:']) {
+          expect(file).not.toContain(secret);
+        }
+      }
+      expect(mockInvoke).not.toHaveBeenCalledWith('credential_open', expect.anything());
+      const config = JSON.parse(plain).configuration;
+      expect(config.credentials).toBeUndefined();
+      expect(config.connections.connections[0]).not.toHaveProperty('rdpClipboard');
+      expect(ConnectionStorageManager.getConnections()[0].rdpClipboard).toBe(true);
+      expect(JSON.parse(connections)).toEqual(config.connections);
+      expect(JSON.parse(profiles)).toEqual(config.profiles);
+      expect(ConnectionStorageManager.getConnections()[0].username).toBe('old-login');
+
+      localStorage.clear();
+      mockReadTextFile.mockResolvedValue(plain);
+      const { importAllConfig } = await import('../lib/config-export-import');
+      await importAllConfig(false);
+      const [rdp, ssh] = ConnectionStorageManager.getConnections();
+      expect(rdp).toMatchObject({ username: 'current-login', domain: 'new-domain', askForPassword: true });
+      expect(ssh).toMatchObject({ username: 'current-login', tunnelUsername: 'current-login',
+        proxyUsername: 'current-login', jumpHosts: [{ username: 'current-login' }] });
+      expect(ConnectionProfileManager.getProfiles()[0]).toMatchObject({
+        username: 'current-login', jumpHosts: [{ username: 'current-login' }],
+      });
+    });
+
+    it('keeps plain exports in the original format when no owner references the vault', async () => {
+      seedLocalStorage();
+      localStorage.setItem(store, JSON.stringify([entry]));
+      const plain = await exportWithPassphrase();
+      expect(JSON.parse(plain).version).toBe(1);
+      expect(plain).not.toContain(entry.id);
+      expect(plain).not.toContain(entry.name);
+    });
+
+    it('authenticates the VNC mode and remaps a protected Mac account in v5', async () => {
+      const { importAllConfig, WrongPassphraseError } = await import('../lib/config-export-import');
+      const mac = { name: 'Mac', protocol: 'VNC', host: 'mac.test', username: 'ops', port: 5900, vncAuth: 'macos' } as const;
+      ConnectionStorageManager.saveConnection({ ...mac, password: sealedPassword });
+      ConnectionStorageManager.saveConnection({ ...mac, credentialId: entry.id });
+      const raw = await exportWithPassphrase('test');
+      const disk = JSON.parse(raw);
+      expect(disk.version).toBe(5);
+      expect(raw).not.toContain(sealedPassword);
+      delete disk.configuration.connections.connections.at(-2).vncAuth;
+      mockReadTextFile.mockResolvedValue(JSON.stringify(disk));
+      await expect(importAllConfig(false, 'test')).rejects.toThrow(WrongPassphraseError);
+      localStorage.clear();
+      mockReadTextFile.mockResolvedValue(raw);
+      await importAllConfig(false, 'test');
+      const [direct, linked] = ConnectionStorageManager.getConnections().slice(-2);
+      expect(direct).toMatchObject({ ...mac, password: sealedPassword });
+      expect(linked).toMatchObject({ ...mac, credentialId: JSON.parse(localStorage.getItem(store)!)[0].id });
+      expect(linked.credentialId).not.toBe(entry.id);
+    });
+
+    it('authenticates Web URLs with the rest of a v4 shared-credential and managed-key backup', async () => {
+      const { exportAllConfig, importAllConfig, WrongPassphraseError } = await import('../lib/config-export-import');
+      const crypto = mockInvoke.getMockImplementation()!;
+      const sealed = 'b1:salt:nonce:managed';
+      mockInvoke.mockImplementation(async (command: unknown, args: unknown) =>
+        command === 'managed_backup_export' ? sealed : crypto(command, args));
+      ConnectionStorageManager.saveConnection(web);
+      mockSave.mockResolvedValue('/tmp/config.json');
+      await exportAllConfig({ credentialsPassphrase: 'test', managedKeys: { passphrase: 'test', expectedIds: [] } });
+      const raw = mockWriteTextFile.mock.calls[0][1];
+      const disk = JSON.parse(raw);
+      expect(disk.version).toBe(4);
+      expect(disk.configuration.managedKeys).toBe(sealed);
+      disk.configuration.connections.connections.at(-1).web.url += '/changed';
+      mockReadTextFile.mockResolvedValue(JSON.stringify(disk));
+      const before = { ...localStorage };
+      await expect(importAllConfig(false, 'test')).rejects.toThrow(WrongPassphraseError);
+      expect({ ...localStorage }).toEqual(before);
+      expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
+
+      localStorage.clear();
+      mockReadTextFile.mockResolvedValue(raw);
+      expect(await importAllConfig(false, 'test')).toMatchObject({ connections: 3, credentials: 2 });
+      const [ssh, , site] = ConnectionStorageManager.getConnections();
+      expect(ssh.credentialId).toEqual(JSON.parse(localStorage.getItem(store)!)[0].id);
+      expect(site).toMatchObject(web);
+      expect(site).not.toHaveProperty('credentialId');
+      expect(mockInvoke).toHaveBeenCalledWith('managed_backup_stage', expect.objectContaining({ sealed }));
+    });
+
+    it('authenticates references, re-seals one account and remaps every owner without overwriting local entries', async () => {
+      const archive = await exportWithPassphrase('test');
+      const disk = JSON.parse(archive);
+      expect(disk.version).toBe(3);
+      for (const secret of [entry.id, entry.notes, entry.name, entry.password, 'hunter2']) expect(archive).not.toContain(secret);
+      const archiveId = disk.configuration.connections.connections[0].credentialId;
+      const { importAllConfig, WrongPassphraseError } = await import('../lib/config-export-import');
+      const before = { ...localStorage };
+      disk.configuration.connections.connections[0].credentialId = entry.id;
+      mockReadTextFile.mockResolvedValue(JSON.stringify(disk));
+      await expect(importAllConfig(false, 'test')).rejects.toThrow(WrongPassphraseError);
+      expect({ ...localStorage }).toEqual(before);
+      mockReadTextFile.mockResolvedValue(archive);
+      expect((await importAllConfig(false, 'test'))?.credentials).toBe(2);
+      const [old, restored] = JSON.parse(localStorage.getItem(store)!);
+      expect(old).toEqual(entry);
+      expect(restored).toEqual({ ...entry, id: expect.any(String) });
+      expect([entry.id, archiveId]).not.toContain(restored.id);
+      for (const row of [...ConnectionStorageManager.getConnections(), ...ConnectionProfileManager.getProfiles()]) {
+        expect(row).toMatchObject({ credentialId: restored.id, proxyCredentialId: restored.id,
+          sudoCredentialId: restored.id, jumpHosts: [{ credentialId: restored.id }] });
+        expect(row.password).toBeUndefined();
+      }
+      expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === 'credential_seal')).toHaveLength(1);
+      expect(mockInvoke).toHaveBeenCalledWith('managed_backup_stage', expect.objectContaining({
+        before: expect.objectContaining({ [store]: JSON.stringify([entry]) }),
+      }));
+      expect(mockInvoke).toHaveBeenCalledWith('managed_backup_commit', expect.objectContaining({
+        after: expect.objectContaining({ [store]: JSON.stringify([old, restored]) }),
+      }));
+    });
+
+    it('does not authorize a local credential by ID through standalone JSON import', () => {
+      const raw = localStorage.getItem('r-shell-connections')!;
+      ConnectionStorageManager.importConnections('{"connections":' + raw + '}');
+      ConnectionProfileManager.importProfiles(raw);
+      for (const row of [...ConnectionStorageManager.getConnections(), ...ConnectionProfileManager.getProfiles()]) {
+        expect(JSON.stringify(row)).not.toContain(entry.id);
+        expect(row.askForPassword).toBe(true);
+      }
+    });
+  });
+
   it('is absent unless a passphrase was given', async () => {
     const bundle = JSON.parse(await exportWithPassphrase());
     expect(bundle.data.credentials).toBeUndefined();
@@ -734,6 +1089,23 @@ describe('credentials block', () => {
     expect(text).not.toContain(sealedPassword);
     const payload = JSON.parse(decodeURIComponent(atob(bundle.data.credentials.sealed.split(':')[3])));
     expect(payload.connections['conn-sealed']).toEqual({ password: 'hunter2', tunnelPassword: 'bastion-pw' });
+  });
+
+  it('rejects credentials attached to Web connections inside the encrypted block', async () => {
+    const { importAllConfig, WrongPassphraseError } = await import('../lib/config-export-import');
+    const site = ConnectionStorageManager.saveConnection(web);
+    const disk = JSON.parse(await exportWithPassphrase('test'));
+    const encrypted = disk.configuration.credentials;
+    const block = JSON.parse(decodeURIComponent(atob(encrypted.sealed.split(':')[3])));
+    expect(block.connections[site.id]).toBeUndefined();
+    block.connections[site.id] = { password: 'unexpected' };
+    encrypted.sealed = `b1:salt:${btoa('test')}:${btoa(encodeURIComponent(JSON.stringify(block)))}`;
+    mockOpen.mockResolvedValue('/tmp/config.json');
+    mockReadTextFile.mockResolvedValue(JSON.stringify(disk));
+    const before = { ...localStorage };
+    await expect(importAllConfig(false, 'test')).rejects.toThrow(WrongPassphraseError);
+    expect({ ...localStorage }).toEqual(before);
+    expect(mockInvoke).not.toHaveBeenCalledWith('managed_backup_stage', expect.anything());
   });
 
   it.each(['connection', 'jump host'])(
@@ -1160,6 +1532,116 @@ describe('credentials block', () => {
     });
   });
 
+  describe('cloud sync storage settings', () => {
+    const STORAGE = 'b1:salt:nonce:storage';
+
+    /** Backend double: hands out one sealed storage block and answers restores. */
+    function installSyncBackend({ exported = (): unknown => STORAGE, restore = (): unknown => true } = {}) {
+      const crypto = mockInvoke.getMockImplementation()!;
+      mockInvoke.mockImplementation(async (command: unknown, args: unknown) => {
+        if (command === 'config_sync_export_storage') return exported();
+        if (command === 'config_sync_import_storage') return restore();
+        return crypto(command, args);
+      });
+    }
+    const calls = (name: string) => mockInvoke.mock.calls.filter(([command]) => command === name);
+
+    async function importBundle(json: string, options: { credentialsPassphrase?: string; skipCredentials?: boolean }) {
+      const { applyConfigBundle } = await import('../lib/config-export-import');
+      return applyConfigBundle(JSON.parse(json), options);
+    }
+
+    it('are sealed by the backend and exported next to the credentials block', async () => {
+      installSyncBackend();
+      const bundle = JSON.parse(await exportWithPassphrase('correct horse'));
+      expect(calls('config_sync_export_storage')).toEqual([
+        ['config_sync_export_storage', { passphrase: 'correct horse' }],
+      ]);
+      expect(bundle.data.credentials.syncStorage).toBe(STORAGE);
+    });
+
+    it('are exported even when no connection has a secret', async () => {
+      localStorage.clear();
+      installSyncBackend();
+      const bundle = JSON.parse(await exportWithPassphrase('correct horse'));
+      expect(bundle.data.credentials).toMatchObject({ format: 'r-shell-credentials-v2', syncStorage: STORAGE });
+      expect(bundle.data.credentials.sealed).toMatch(/^b1:/);
+    });
+
+    it('are not requested without a passphrase', async () => {
+      installSyncBackend();
+      const bundle = JSON.parse(await exportWithPassphrase());
+      expect(calls('config_sync_export_storage')).toHaveLength(0);
+      expect(bundle.data.credentials).toBeUndefined();
+    });
+
+    it('are left out, without failing the export, when the sync state cannot be read', async () => {
+      // Tauri rejects an invoke with the command's error string, not an Error.
+      installSyncBackend({ exported: () => Promise.reject('SYNC_BUSY') });
+      const bundle = JSON.parse(await exportWithPassphrase('correct horse'));
+      expect(bundle.data.credentials.sealed).toMatch(/^b1:/);
+      expect(bundle.data.credentials).not.toHaveProperty('syncStorage');
+    });
+
+    it('are restored last, with the passphrase, and reported in the result', async () => {
+      let connectionsAtRestore: string | null = null;
+      installSyncBackend({
+        restore: () => {
+          connectionsAtRestore = localStorage.getItem('r-shell-connections');
+          return true;
+        },
+      });
+      const json = await exportWithPassphrase('correct horse');
+      localStorage.clear();
+      const result = await importBundle(json, { credentialsPassphrase: 'correct horse' });
+      expect(calls('config_sync_import_storage')).toEqual([
+        ['config_sync_import_storage', { passphrase: 'correct horse', sealed: STORAGE }],
+      ]);
+      expect(connectionsAtRestore).not.toBeNull();
+      expect(result).toMatchObject({ syncStorage: 'restored', connections: 3, credentials: 1 });
+    });
+
+    it('are reported as kept when this device has its own sync setup', async () => {
+      installSyncBackend({ restore: () => false });
+      const json = await exportWithPassphrase('correct horse');
+      localStorage.clear();
+      const result = await importBundle(json, { credentialsPassphrase: 'correct horse' });
+      expect(result).toMatchObject({ syncStorage: 'kept', connections: 3, credentials: 1 });
+    });
+
+    it('are left alone when the credentials are skipped or the passphrase is wrong', async () => {
+      installSyncBackend();
+      const json = await exportWithPassphrase('correct horse');
+      localStorage.clear();
+      const { WrongPassphraseError } = await import('../lib/config-export-import');
+      await expect(importBundle(json, { credentialsPassphrase: 'wrong' })).rejects.toBeInstanceOf(WrongPassphraseError);
+      const result = await importBundle(json, { skipCredentials: true });
+      expect(result.syncStorage).toBeNull();
+      expect(calls('config_sync_import_storage')).toHaveLength(0);
+    });
+
+    it.each(['SYNC_EXPORT_UNREADABLE', 'SYNC_BUSY'])(
+      'do not fail the import when the backend answers %s',
+      async (code) => {
+        installSyncBackend({ restore: () => Promise.reject(code) });
+        const json = await exportWithPassphrase('correct horse');
+        localStorage.clear();
+        const result = await importBundle(json, { credentialsPassphrase: 'correct horse' });
+        expect(result).toMatchObject({ syncStorage: null, connections: 3, credentials: 1 });
+      },
+    );
+
+    it('ignore a storage value that is not a sealed block', async () => {
+      installSyncBackend();
+      const bundle = JSON.parse(await exportWithPassphrase('correct horse'));
+      bundle.data.credentials.syncStorage = 'plain';
+      localStorage.clear();
+      const result = await importBundle(JSON.stringify(bundle), { credentialsPassphrase: 'correct horse' });
+      expect(calls('config_sync_import_storage')).toHaveLength(0);
+      expect(result).toMatchObject({ syncStorage: null, connections: 3 });
+    });
+  });
+
   it('rejects a wrong passphrase before writing anything', async () => {
     const text = await exportWithPassphrase('correct horse');
     const before = localStorage.getItem('r-shell-connections');
@@ -1184,5 +1666,112 @@ describe('credentials block', () => {
     const imported = ConnectionStorageManager.getConnections().find((c) => c.name === 'Sealed Server');
     expect(imported).toBeDefined();
     expect(imported?.password).toBeUndefined();
+  });
+});
+
+describe('managed-key backups', () => {
+  const id = 'SHA256:fixture';
+  const sealed = 'b1:salt:nonce:ciphertext';
+
+  beforeEach(() => {
+    mockInvoke.mockReset();
+    mockSave.mockResolvedValue('/tmp/managed.json');
+    ConnectionStorageManager.saveConnection({
+      name: 'Managed host', host: 'host.example', port: 22, username: 'user',
+      protocol: 'SSH', authMethod: 'publickey', managedKeyId: id,
+    });
+  });
+
+  it('carries shared references by default, in an envelope older clients reject', async () => {
+    const { exportAllConfig, pickConfigBundle, bundleHasCredentials } = await import('../lib/config-export-import');
+    await exportAllConfig();
+    const raw = mockWriteTextFile.mock.calls[0][1] as string;
+    const disk = JSON.parse(raw);
+    expect(disk.data).toBeUndefined();
+    expect(disk.configuration.connections.connections.at(-1).managedKeyId).toBe(id);
+    expect(disk.configuration.managedKeys).toBeUndefined();
+    expect(mockInvoke.mock.calls.some(([name]) => name === 'managed_backup_export')).toBe(false);
+    mockReadTextFile.mockResolvedValue(raw);
+    mockOpen.mockResolvedValue('/tmp/managed.json');
+    expect(bundleHasCredentials((await pickConfigBundle())!)).toBe(false);
+  });
+
+  it('keeps remembered passphrases independent of private key export', async () => {
+    mockInvoke.mockImplementation(async (command: unknown) => command === 'managed_backup_export' ? sealed : null);
+    const { exportAllConfig, pickConfigBundle, bundleHasCredentials } = await import('../lib/config-export-import');
+    await exportAllConfig({ managedKeys: { passphrase: 'backup passphrase', expectedIds: [id] } });
+    expect(mockInvoke).toHaveBeenCalledWith('managed_backup_export', expect.objectContaining({
+      expectedIds: [id], includePassphrases: false,
+    }));
+    mockOpen.mockResolvedValue('/tmp/managed.json');
+    mockReadTextFile.mockResolvedValue(mockWriteTextFile.mock.calls[0][1]);
+    const parsed = (await pickConfigBundle())!;
+    expect(parsed.data.managedKeys).toBe(sealed);
+    expect(bundleHasCredentials(parsed)).toBe(true);
+  });
+
+  it.each([2, 3, 4])('remaps imported profile IDs while retaining the shared key fingerprint (v%i)', async (version) => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    const profile = { ...ConnectionProfileManager.getProfiles()[0], managedKeyId: id };
+    const connection = { ...ConnectionStorageManager.getConnections()[0], managedKeyId: id, profileId: profile.id };
+    await applyConfigBundle({ version, exportedAt: '', appVersion: '', data: {
+      profiles: [profile], connections: { connections: [connection], folders: [] },
+    } }, { skipCredentials: true });
+    const actual = ConnectionStorageManager.getConnections()[0];
+    const savedProfile = ConnectionProfileManager.getProfiles()[0];
+    expect(actual.profileId).toBe(savedProfile.id);
+    expect(actual.profileId).not.toBe(profile.id);
+    expect(savedProfile.managedKeyId).toBe(actual.managedKeyId);
+  });
+
+  it('rejects a wrong passphrase before touching local settings', async () => {
+    const { applyConfigBundle, WrongPassphraseError } = await import('../lib/config-export-import');
+    mockInvoke.mockImplementation(async (command: unknown) => {
+      if (command === 'managed_backup_stage') throw new Error('BACKUP_AUTH');
+    });
+    const before = localStorage.getItem('r-shell-connections');
+    await expect(applyConfigBundle({ version: 2, exportedAt: '', appVersion: '', data: {
+      managedKeys: sealed, connections: { connections: [], folders: [] },
+    } }, { credentialsPassphrase: 'wrong' })).rejects.toThrow(WrongPassphraseError);
+    expect(localStorage.getItem('r-shell-connections')).toBe(before);
+    expect(mockInvoke.mock.calls.some(([name]) => name === 'managed_backup_commit')).toBe(false);
+  });
+
+  it('replays the committed native image after a lost commit reply', async () => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    let after: Record<string, string | null> = {};
+    mockInvoke.mockImplementation(async (command: unknown, args: { after?: typeof after }) => {
+      if (command === 'managed_backup_commit') {
+        after = args.after!;
+        localStorage.removeItem('r-shell-language');
+        throw new Error('lost commit response');
+      }
+      if (command === 'managed_backup_recovery') return { id: 'fixture', image: after, committed: true };
+    });
+    const result = await applyConfigBundle({ version: 2, exportedAt: '', appVersion: '', data: {
+      language: 'pl',
+    } }, { skipCredentials: true });
+    expect(result.language).toBe(true);
+    expect(localStorage.getItem('r-shell-language')).toBe('pl');
+    expect(mockInvoke).toHaveBeenCalledWith('managed_backup_finish', { id: 'fixture' });
+  });
+
+  it('restores the pre-import configuration if applying the local batch fails', async () => {
+    const { applyConfigBundle } = await import('../lib/config-export-import');
+    const { readStorageImage } = await import('../lib/config-sync/storage');
+    const before = readStorageImage();
+    mockInvoke.mockImplementation(async (command: unknown) => {
+      if (command === 'managed_backup_recovery') return { id: 'fixture', image: before, committed: false };
+    });
+    const failed = vi.spyOn(ConnectionProfileManager, 'importProfiles').mockImplementationOnce(() => {
+      throw new Error('storage full');
+    });
+    try {
+      await expect(applyConfigBundle({ version: 2, exportedAt: '', appVersion: '', data: {
+        connections: { connections: [], folders: [] }, profiles: [],
+      } }, { skipCredentials: true })).rejects.toThrow('storage full');
+      expect(readStorageImage()).toEqual(before);
+      expect(mockInvoke).toHaveBeenCalledWith('managed_backup_finish', { id: 'fixture' });
+    } finally { failed.mockRestore(); }
   });
 });

@@ -3,7 +3,7 @@
  * left them: collapsing a folder is persisted immediately and honoured by a
  * fresh mount (which is what an app restart is, as far as the tree knows).
  */
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { ConnectionManager } from '../components/connection-manager';
@@ -152,5 +152,65 @@ describe('ConnectionManager folder expansion persistence', () => {
     fireEvent.keyDown(screen.getByRole('button', { name: 'Home box' }), { key: 'Enter' });
     expect(onConnect).toHaveBeenCalledTimes(2);
     expect(onConnect).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'Home box' }));
+  });
+
+  it.each(['rshell-connections-changed', 'storage'])('refreshes synchronized records on %s without changing active sessions or collapsed folders', event => {
+    const onConnect = vi.fn(); const onSelect = vi.fn();
+    const activeConnections = new Set<string>();
+    const mounted = render(<ConnectionManager onConnectionSelect={onSelect} onConnectionConnect={onConnect} selectedConnectionId={null} activeConnections={activeConnections} />);
+    fireEvent.click(chevronOf(mounted.container, workId));
+    const folders = ConnectionStorageManager.getFolders().map(folder => folder.id === personalId
+      ? { ...folder, name: 'Synced personal', path: 'Synced personal' } : folder);
+    const connections = ConnectionStorageManager.getConnections().map(connection => connection.folder === 'Personal'
+      ? { ...connection, name: 'Synced home', folder: 'Synced personal' } : connection);
+    folders.push({ id: 'cloud-folder', name: 'Cloud folder', path: 'Cloud folder', createdAt: '2026-01-01' });
+    connections.push({ id: 'cloud-connection', name: 'Cloud server', host: 'cloud.test', port: 22, username: 'user', protocol: 'SSH', folder: 'Cloud folder', createdAt: '2026-01-01' });
+    localStorage.setItem('r-shell-connection-folders', JSON.stringify(folders));
+    localStorage.setItem('r-shell-connections', JSON.stringify(connections));
+    fireEvent(window, new Event(event));
+    expect(screen.queryByText('Home box')).toBeNull();
+    expect(screen.getByText('Synced home')).toBeTruthy();
+    expect(screen.getByText('Synced personal')).toBeTruthy();
+    expect(screen.getByText('Cloud server')).toBeTruthy();
+    expect(screen.queryByText('Prod')).toBeNull();
+
+    localStorage.setItem('r-shell-connection-folders', JSON.stringify(folders.filter(folder => folder.id !== personalId)));
+    localStorage.setItem('r-shell-connections', JSON.stringify(connections.filter(connection => connection.folder !== 'Synced personal')));
+    fireEvent(window, new Event(event));
+    expect(screen.queryByText('Synced home')).toBeNull();
+    expect(screen.queryByText('Synced personal')).toBeNull();
+    expect(screen.getByText('Cloud server')).toBeTruthy();
+    expect(onConnect).not.toHaveBeenCalled(); expect(onSelect).not.toHaveBeenCalled();
+
+    const build = vi.spyOn(ConnectionStorageManager, 'buildConnectionTree');
+    mounted.unmount(); fireEvent(window, new Event(event));
+    expect(build).not.toHaveBeenCalled(); build.mockRestore();
+  });
+});
+
+describe('ConnectionManager folder forms', () => {
+  beforeEach(seedStorage);
+  afterEach(cleanup);
+
+  it.each(['create', 'rename'] as const)('waits for explicit submission when composing a folder name to %s', async (action) => {
+    mount();
+    if (action === 'create') {
+      fireEvent.click(screen.getByRole('button', { name: 'New Folder' }));
+    } else {
+      fireEvent.contextMenu(screen.getByRole('button', { name: 'Personal' }));
+      fireEvent.click(await screen.findByRole('menuitem', { name: 'Rename Folder' }));
+    }
+    const dialog = within(await screen.findByRole('dialog'));
+    const input = dialog.getByRole('textbox', { name: 'Folder Name' });
+    fireEvent.change(input, { target: { value: '项目' } });
+
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 13, isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229, isComposing: false });
+    expect(ConnectionStorageManager.getFolders().some(({ name }) => name === '项目')).toBe(false);
+    expect(dialog.getByRole('textbox', { name: 'Folder Name' })).toBe(input);
+
+    fireEvent.click(dialog.getByRole('button', { name: action === 'create' ? 'Create' : 'Rename' }));
+    expect(ConnectionStorageManager.getFolders().some(({ name }) => name === '项目')).toBe(true);
+    expect(ConnectionStorageManager.getFolders().some(({ name }) => name === 'Personal')).toBe(action === 'create');
   });
 });

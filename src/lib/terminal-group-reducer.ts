@@ -1,3 +1,4 @@
+import { isInteractiveTerminalTab } from './terminal-group-types';
 import type {
   GridNode,
   SplitDirection,
@@ -569,7 +570,7 @@ export function terminalGroupReducer(
       if (!group) return state;
       const index = group.tabs.findIndex((tab) => tab.id === tabId);
       const tab = group.tabs[index];
-      if (!tab || (tab.tabType !== undefined && tab.tabType !== 'terminal')) return state;
+      if (!tab || !isInteractiveTerminalTab(tab)) return state;
 
       const visible = isTerminalTabVisible(state, tabId);
       const hasUnreadOutput = action.type === 'MARK_TAB_UNREAD_OUTPUT';
@@ -602,7 +603,9 @@ export function terminalGroupReducer(
       newTabs[tabIndex] = {
         ...newTabs[tabIndex],
         connectionStatus: status,
+        ...(action.terminalOnly !== undefined ? { terminalOnly: action.terminalOnly } : {}),
         ...(action.rdpResolution !== undefined ? { rdpResolution: action.rdpResolution } : {}),
+        ...(action.rdpScalingMode !== undefined ? { rdpScalingMode: action.rdpScalingMode } : {}),
       };
 
       return {
@@ -614,8 +617,9 @@ export function terminalGroupReducer(
       };
     }
 
+    case 'UPDATE_TAB_CONNECTION':
     case 'UPDATE_TAB_NAME': {
-      const { tabId, name } = action;
+      const { tabId } = action;
       const groupId = state.tabToGroupMap[tabId];
       if (!groupId) return state;
 
@@ -626,7 +630,8 @@ export function terminalGroupReducer(
       if (tabIndex === -1) return state;
 
       const newTabs = [...group.tabs];
-      newTabs[tabIndex] = { ...newTabs[tabIndex], name };
+      const updates = action.type === 'UPDATE_TAB_NAME' ? { name: action.name } : action.connection;
+      newTabs[tabIndex] = { ...newTabs[tabIndex], ...updates };
 
       return {
         ...state,
@@ -652,6 +657,7 @@ export function terminalGroupReducer(
       newTabs[tabIndex] = {
         ...newTabs[tabIndex],
         reconnectCount: (newTabs[tabIndex].reconnectCount ?? 0) + 1,
+        ...(action.terminalOnly !== undefined ? { terminalOnly: action.terminalOnly } : {}),
         connectionStatus: 'connecting',
       };
 

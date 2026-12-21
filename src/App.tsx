@@ -1,18 +1,27 @@
-import { buildDesktopConnectRequest, desktopConnect, DesktopConnectCancelledError } from '@/lib/desktop-connect';
+import { buildDesktopConnectRequest, desktopConnect, desktopTabDisplay, DesktopConnectCancelledError } from '@/lib/desktop-connect';
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { LayoutDashboard, Server } from 'lucide-react';
+import type { PanelImperativeHandle } from 'react-resizable-panels';
 import { useTranslation } from 'react-i18next';
-import { applyLanguageFromPreference } from './lib/i18n';
 import { folderPathFromArg } from './lib/connection-folder';
+import { rememberWebAddress, useWebLauncher } from './lib/use-web-launcher';
+import { useRecentConnections } from './lib/use-recent-connections';
 import { useLazyTabs } from './lib/use-lazy-tabs';
-import { reconcileSessionHealth } from './lib/session-health';
+import { isSshTerminalTab, reconcileSessionHealth } from './lib/session-health';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { MenuBar } from './components/menu-bar';
 import { ConnectionManager } from './components/connection-manager';
-import { SystemMonitor } from './components/system-monitor';
+import { DashboardSidebar } from './components/dashboard-sidebar';
+import { DashboardProvider } from './lib/dashboard-context';
+import { DASHBOARD_EDIT_CONNECTION_EVENT, DASHBOARD_NEW_CONNECTION_EVENT } from './lib/dashboard-config';
+import { SessionMonitors } from './components/session-monitors';
+import type { MonitorColumns } from './lib/monitor-config';
 import { LogMonitor } from './components/log-monitor';
 import { PortForwardingPanel } from './components/port-forwarding-panel';
-import { initSocksProxyStore, savedProxiesFor, startSocksProxy } from './lib/socks-proxy-store';
+import { initForwardStore } from './lib/port-forwarding';
+import { forgetForwardSession, startSavedForwards } from './lib/forwarding-storage';
 import { StatusBar } from './components/status-bar';
 import { ConnectionDialog, ConnectionConfig } from './components/connection-dialog';
 import { HostKeyChangedDialog } from './components/host-key-changed-dialog';
@@ -26,15 +35,18 @@ import { useAppearanceSettings } from './lib/use-appearance-settings';
 import { UpdateChecker, type UpdateAnnouncement } from './components/update-checker';
 import { toConnectionConfig } from './lib/connection-config';
 import { buildFtpConnectRequest } from './lib/ftp-connect-request';
-import { ActiveConnectionsManager, ConnectionStorageManager, connectionHasCredentials, getStorageCorruption, markSealFailed, clearSealFailed } from './lib/connection-storage';
+import { type ConnectionData, ActiveConnectionsManager, ConnectionStorageManager, connectionHasCredentials, connectionRestoresUnattended, getStorageCorruption, markSealFailed, clearSealFailed } from './lib/connection-storage';
 import { beginConnect, endConnect, nextDuplicateId } from './lib/connect-guard';
 import { ConnectionProfileManager } from './lib/connection-profiles';
 import { openConnectionSecrets, sealLegacySecrets, sealSecret, isLegacyPlaintext, CONNECT_SECRET_FIELDS, SECRET_FIELDS } from './lib/credential-crypto';
 import type { DetachedSession } from './components/connection-manager';
-import { isDesktopProtocol } from './lib/protocol-config';
+import { isDesktopProtocol, isStreamProtocol, isSupportedProtocol } from './lib/protocol-config';
+import { isMacScreenSharing, validMacLogin } from './lib/vnc-auth';
+import { closeTerminalStream, getStreamSource, openTerminalStream, type StreamSource } from './lib/terminal-stream';
 import { buildSftpConnectRequest, buildSshConnectRequest, getConnectionTimeoutSetting } from './lib/ssh-connect-request';
 import { sshConnect } from '@/lib/ssh-connect';
 import { sftpConnect, cancelSshConnect, sshRouteTimeoutMs, SshConnectionError } from '@/lib/ssh-auth-flow';
+import { SshAuthPromptDialog } from './components/ssh-auth-prompt-dialog';
 import { SshKeyUnlockDialog } from './components/ssh-key-unlock-dialog';
 import { registerRestoration, clearAllRestorations } from './lib/restoration-manager';
 import { requestDetach } from './lib/terminal-detach-registry';
@@ -56,7 +68,9 @@ import { TerminalGroupProvider, useTerminalGroups } from './lib/terminal-group-c
 import { TerminalCallbacksProvider } from './lib/terminal-callbacks-context';
 import { GridRenderer } from './components/terminal/grid-renderer';
 import { ErrorBoundary } from './components/error-boundary';
-import type { TerminalTab } from './lib/terminal-group-types';
+import { isInteractiveTerminalTab, type TerminalTab } from './lib/terminal-group-types';
+import { getTabDisplayName } from './lib/terminal-group-utils';
+import { closeLocalShell } from './lib/local-shell-runtime';
 import { Toaster } from './components/ui/sonner';
 import {
   AlertDialog,
@@ -131,6 +145,36 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
+// A broken or missing reference must take the same repair path as an
+// unconfigured password. Never send a stale inline value or leave plaintext
+// in the edit form when a later hop fails to open.
+async function prepareSavedConnection(connection: ConnectionData, interactive = true) {
+  if (connection.askForPassword && connection.authMethod !== 'keyboard-interactive') return false;
+  if (!interactive && !connectionRestoresUnattended(connection)) return false;
+  const opened = { ...connection };
+  try {
+    await openConnectionSecrets(opened);
+  } catch (error) {
+    if (interactive && error instanceof Error && error.message) notify.error(error.message);
+    return false;
+  }
+  if (!connectionHasCredentials(opened)) return false;
+  if (isMacScreenSharing(opened) && !validMacLogin(opened)) return false;
+  Object.assign(connection, opened);
+  return true;
+}
+
+function tabConnection({ name, host, username, protocol, terminalOnly }: ConnectionConfig) {
+  const tabType: TerminalTab['tabType'] = isDesktopProtocol(protocol) ? 'desktop'
+    : protocol === 'SFTP' || protocol === 'FTP' ? 'file-browser' : 'terminal';
+  return { name, host, username, protocol, tabType, terminalOnly: !!terminalOnly };
+}
+
+// The viewer uses the tab's protocol to select its rendering and input paths.
+function desktopTransportChanged(tab: TerminalTab, protocol: string): boolean {
+  return tab.tabType === 'desktop' ? tab.protocol !== protocol : isDesktopProtocol(protocol);
+}
+
 function AppContent() {
   const { t } = useTranslation();
   const appearance = useAppearanceSettings();
@@ -144,10 +188,12 @@ function AppContent() {
   // the first layout, and cap them so small windows still have a main area.
   const leftSidebarMinSize = Math.min(35, 220 / Math.max(windowWidth - 12, 1) * 100);
   const rightSidebarMinSize = Math.min(35, 260 / Math.max(windowWidth - 12, 1) * 100);
+  const rightSidebarRef = useRef<PanelImperativeHandle | null>(null);
   const [selectedConnection, setSelectedConnection] = useState<ConnectionNode | null>(null);
 
   // Terminal group state from context
   const { state, dispatch, activeGroup, activeTab, activeConnection } = useTerminalGroups();
+  const [leftSidebarTab, setLeftSidebarTab] = useState(activeTab?.tabType === 'dashboard' ? 'dashboards' : 'connections');
   const editorTabs = useEditorTabs()!;
   const { confirmCloseTabs, focusTab } = editorTabs;
   const workingDirectorySequenceRef = useRef(0);
@@ -176,12 +222,15 @@ function AppContent() {
   // Modal states
   const [connectionDialogOpen, setConnectionDialogOpen] = useState(false);
   const [connectionInitialFolder, setConnectionInitialFolder] = useState<string | undefined>();
+  const [showLocalShellSettings, setShowLocalShellSettings] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
   const [authenticatorOpen, setAuthenticatorOpen] = useState(false);
   // Sessions-still-connected quit prompt: the backend quit guard emits
   // `confirm-quit-sessions` with the active session count when quitting
   // would tear down live SSH or remote desktop work (quit_guard.rs).
   const [sessionQuitCount, setSessionQuitCount] = useState<number | null>(null);
+  const { openWeb, confirmation: webConfirmation } = useWebLauncher();
+  const [editingWebConnection, setEditingWebConnection] = useState<ConnectionData | null>(null);
   const [editingConnection, setEditingConnection] = useState<ConnectionConfig | null>(null);
   // Track whether the edit dialog was opened due to a failed connection attempt (double-click)
   // vs. direct edit (right-click). When non-null and matches saved config id, auto-connect after save.
@@ -208,6 +257,23 @@ function AppContent() {
 
   // Right sidebar tab & log monitor integration
   const rightSidebar = useLazyTabs("monitor");
+  // The sidebar is removed for file, desktop, and dashboard tabs. Keep the
+  // monitor portal's container stable and reattach it when the sidebar returns.
+  const [monitorHost] = useState(() => {
+    const node = document.createElement('div');
+    node.className = 'h-full';
+    return node;
+  });
+  const attachMonitorHost = useCallback((slot: HTMLDivElement | null) => {
+    if (!slot) return;
+    slot.appendChild(monitorHost);
+    return () => monitorHost.remove();
+  }, [monitorHost]);
+  const handleMonitorColumnsChange = useCallback((columns: MonitorColumns) => {
+    const panel = rightSidebarRef.current;
+    const width = columns * 260 + (columns - 1) * 16 + 8;
+    if (columns > 1 && panel && panel.getSize().inPixels < width) panel.resize(`${width}px`);
+  }, []);
   const [externalLogPath, setExternalLogPath] = useState<string | undefined>();
   const [externalLogPathKey, setExternalLogPathKey] = useState(0);
 
@@ -251,16 +317,28 @@ function AppContent() {
     applyPreset,
   } = useLayout();
 
+  const leftSidebarSize = layout.leftSidebarVisible
+    ? Math.min(35, Math.max(layout.leftSidebarSize, leftSidebarMinSize))
+    : 0;
+  // Stored sidebar sizes are percentages of the full workspace. The tools
+  // panel now shares a resize group with the terminal area to its left.
+  const workspaceFraction = (100 - leftSidebarSize) / 100;
+  const mainMinSize = 30 / workspaceFraction;
+  const rightSizeInGroup = Math.min(100 - mainMinSize, Math.max(layout.rightSidebarSize, rightSidebarMinSize) / workspaceFraction);
+
   // For drag-driven changes react-resizable-panels v4 defers `onLayout` until
   // the pointer is released (it also fires on mount and on constraint changes,
   // both without user interaction). Writing panel sizes on every move instead
   // (v3's `onResize`) fed a changed `defaultSize` back into the group mid-drag,
   // which made v4 re-derive the layout from constraints and froze the
   // separator after the first pixel of travel.
-  const handleHorizontalLayout = useCallback((next: Record<string, number>) => {
+  const handleNavigationLayout = useCallback((next: Record<string, number>) => {
     if (next['left-sidebar'] !== undefined) setLeftSidebarSize(next['left-sidebar']);
-    if (next['right-sidebar'] !== undefined) setRightSidebarSize(next['right-sidebar']);
-  }, [setLeftSidebarSize, setRightSidebarSize]);
+  }, [setLeftSidebarSize]);
+
+  const handleToolsLayout = useCallback((next: Record<string, number>) => {
+    if (next['right-sidebar'] !== undefined) setRightSidebarSize(next['right-sidebar'] * workspaceFraction);
+  }, [setRightSidebarSize, workspaceFraction]);
 
   const handleVerticalLayout = useCallback((next: Record<string, number>) => {
     if (next['file-browser'] !== undefined) setBottomPanelSize(next['file-browser']);
@@ -271,12 +349,16 @@ function AppContent() {
     return Object.values(state.groups).flatMap(g => g.tabs);
   }, [state.groups]);
 
-  // tab.id → tab name: the port-forwarding panel labels each proxy's owning
-  // session (a proxy's connection_id is a tab id).
-  const connectionNames = useMemo(
-    () => Object.fromEntries(allTabs.map(tab => [tab.id, tab.name])),
-    [allTabs],
-  );
+  // Forwarding runs belong to terminal sessions. An editor can also point
+  // at a duplicate session, whose saved connection ID differs from its tab ID.
+  const activeSshTab = allTabs.find(tab => tab.id === activeConnection?.connectionId && isSshTerminalTab(tab));
+  const connectionNames = useMemo(() => {
+    const owners = allTabs.filter(isSshTerminalTab);
+    return Object.fromEntries([
+      ...detachedSessions.map(session => [session.connectionId, session.name] as const),
+      ...owners.map(tab => [tab.id, getTabDisplayName(tab, owners)] as const),
+    ]);
+  }, [allTabs, detachedSessions]);
 
   // Memoized set of active connection IDs — stable reference prevents
   // ConnectionManager from rebuilding its tree on every parent render.
@@ -286,7 +368,7 @@ function AppContent() {
   );
 
   const activeTerminalId = activeTab
-    && (activeTab.tabType === undefined || activeTab.tabType === 'terminal')
+    && isInteractiveTerminalTab(activeTab)
     && activeTab.connectionStatus !== 'pending'
     ? activeTab.id
     : null;
@@ -296,11 +378,6 @@ function AppContent() {
       dispatchTerminalCommand(activeTerminalId, command);
     }
   }, [activeTerminalId]);
-
-  // Apply stored language preference (follows OS locale when set to "auto")
-  useEffect(() => {
-    void applyLanguageFromPreference();
-  }, []);
 
   useEffect(() => {
     const refreshShortcutBindings = () => {
@@ -344,6 +421,7 @@ function AppContent() {
   // Without the cancel the attempt lingers until its own timeout (30 s
   // against a down host) and can settle after the tab is gone.
   const cancelPendingTerminalConnect = useCallback((tab: TerminalTab) => {
+    if (tab.tabType === 'dashboard' || tab.tabType === 'local-terminal') return;
     cancelSshConnect(tab.id);
     if (
       (tab.connectionStatus === 'pending' || tab.connectionStatus === 'connecting') &&
@@ -363,6 +441,15 @@ function AppContent() {
   // its own session, so disconnecting here never takes down another tab's
   // connection.
   const disconnectTabBackend = useCallback((tab: TerminalTab, remainingTabs: TerminalTab[], released: Set<string>) => {
+    if (tab.tabType === 'dashboard') return;
+    if (isStreamProtocol(tab.protocol)) {
+      void closeTerminalStream(tab.id).catch(error => notify.error(t('terminalStream.ioError', { message: String(error) })));
+      return;
+    }
+    if (tab.tabType === 'local-terminal') {
+      void closeLocalShell(tab.id).catch(error => notify.error(t('localShell.closeFailed'), { description: String(error) }));
+      return;
+    }
     if (tab.tabType === 'desktop') {
       // Desktop sessions are established by desktop_connect and live in their
       // own backend map, not with the PTY/SSH connections.
@@ -377,36 +464,53 @@ function AppContent() {
     const connectionId = tab.editorConnectionId ?? tab.id;
     if (tab.tabType !== 'editor') cancelPendingTerminalConnect(tab);
     if (released.has(connectionId)
-      || remainingTabs.some(item => item.id === connectionId || item.editorConnectionId === connectionId)
-      || detachedSessions.some(session => session.connectionId === connectionId)
-      || loadOpenEditors().some(editor => editor.connectionId === connectionId)) return;
+      || remainingTabs.some(item => item.id === connectionId)
+      || detachedSessions.some(session => session.connectionId === connectionId)) return;
+    if (isSshTerminalTab(tab)) forgetForwardSession(connectionId);
+    if (remainingTabs.some(item => item.editorConnectionId === connectionId)
+      || loadOpenEditors().some(editor => editor.connectionId === connectionId)) {
+      // An editor may retain the SSH session after its terminal closes, but
+      // must not inherit that terminal's listeners.
+      if (isSshTerminalTab(tab)) {
+        void invoke('stop_forwards_for_session', { sessionId: connectionId }).catch(error =>
+          notify.error(t('portForwarding.stopFailed'), { description: String(error) }));
+      }
+      return;
+    }
     released.add(connectionId);
     const command = tab.protocol === 'SFTP' ? 'sftp_standalone_disconnect'
       : tab.protocol === 'FTP' ? 'ftp_disconnect' : 'ssh_disconnect';
     void invoke(command, { connection_id: connectionId }).catch(() => {});
-  }, [cancelPendingTerminalConnect, detachedSessions]);
+  }, [cancelPendingTerminalConnect, detachedSessions, t]);
+
+  const removeTabs = useCallback((tabIds: string[]) => {
+    const closing = new Set(tabIds);
+    const currentTabs = Object.values(stateRef.current.groups).flatMap(group => group.tabs);
+    const remaining = currentTabs.filter(tab => !closing.has(tab.id));
+    const released = new Set<string>();
+    for (const tab of currentTabs) {
+      if (!closing.has(tab.id)) continue;
+      const groupId = stateRef.current.tabToGroupMap[tab.id];
+      dispatch({ type: 'REMOVE_TAB', groupId, tabId: tab.id });
+      disconnectTabBackend(tab, remaining, released);
+    }
+    if (remaining.length === 0) ActiveConnectionsManager.clearActiveConnections();
+  }, [dispatch, disconnectTabBackend]);
+
+  // An exited shell owns a terminal tab. Its teardown can finish even while
+  // another tab is waiting for the user to confirm an unsaved editor.
+  const handleShellExit = useCallback((tabId: string) => removeTabs([tabId]), [removeTabs]);
 
   const closingTabIds = useRef(new Set<string>());
   const handleCloseTabs = useCallback(async (tabIds: string[]) => {
     if (tabIds.some(id => closingTabIds.current.has(id))) return;
     tabIds.forEach(id => closingTabIds.current.add(id));
     try {
-      if (!await confirmCloseTabs(tabIds)) return;
-      const closing = new Set(tabIds);
-      const currentTabs = Object.values(stateRef.current.groups).flatMap(group => group.tabs);
-      const remaining = currentTabs.filter(tab => !closing.has(tab.id));
-      const released = new Set<string>();
-      for (const tab of currentTabs) {
-        if (!closing.has(tab.id)) continue;
-        const groupId = stateRef.current.tabToGroupMap[tab.id];
-        dispatch({ type: 'REMOVE_TAB', groupId, tabId: tab.id });
-        disconnectTabBackend(tab, remaining, released);
-      }
-      if (remaining.length === 0) ActiveConnectionsManager.clearActiveConnections();
+      if (await confirmCloseTabs(tabIds)) removeTabs(tabIds);
     } finally {
       tabIds.forEach(id => closingTabIds.current.delete(id));
     }
-  }, [confirmCloseTabs, dispatch, disconnectTabBackend]);
+  }, [confirmCloseTabs, removeTabs]);
 
   const handleCloseTab = useCallback((tabId: string) => handleCloseTabs([tabId]), [handleCloseTabs]);
 
@@ -433,9 +537,8 @@ function AppContent() {
       // on Windows/Linux the process exits with the last window per
       // platform convention. Every close entry point (keyboard shortcut,
       // web menu and macOS menu close_connection) converges here.
-      import('@tauri-apps/api/window')
-        .then(({ getCurrentWindow }) => getCurrentWindow().close())
-        .catch(() => {});
+      // Window lookup can throw outside Tauri, and the native close can reject.
+      void Promise.resolve().then(() => getCurrentWindow().close()).catch(() => {});
       return;
     }
 
@@ -445,10 +548,12 @@ function AppContent() {
   // Keyboard shortcuts: layout + split view
   const splitViewShortcuts = useMemo(() => {
     const groupIds = Object.keys(state.groups);
-    // Ctrl+Shift+PageUp/PageDown — move the active tab one slot in its group.
-    const moveActiveTab = (delta: -1 | 1) => {
-      if (!activeGroup?.activeTabId) return;
-      const fromIndex = activeGroup.tabs.findIndex((t) => t.id === activeGroup.activeTabId);
+    const moveTab = (delta: -1 | 1) => {
+      if (!activeGroup) return;
+      // A keyboard-focused tab header can differ from the tab displayed in the pane.
+      const header = document.activeElement?.closest<HTMLElement>('[data-tab-bar-group] [data-tab-id]');
+      const tabId = header?.dataset.tabId ?? activeGroup.activeTabId;
+      const fromIndex = activeGroup.tabs.findIndex(tab => tab.id === tabId);
       const toIndex = fromIndex + delta;
       if (fromIndex === -1 || toIndex < 0 || toIndex >= activeGroup.tabs.length) return;
       dispatch({ type: 'REORDER_TAB', groupId: activeGroup.id, fromIndex, toIndex });
@@ -491,8 +596,8 @@ function AppContent() {
             dispatch({ type: 'ACTIVATE_TAB', groupId: activeGroup.id, tabId: activeGroup.tabs[prevIndex].id });
           }
         },
-        moveTabLeft: () => moveActiveTab(-1),
-        moveTabRight: () => moveActiveTab(1),
+        moveTabLeft: () => moveTab(-1),
+        moveTabRight: () => moveTab(1),
       },
       shortcutBindings,
     );
@@ -507,15 +612,15 @@ function AppContent() {
 
   // Save active connections when tabs change (for restore on next launch)
   useEffect(() => {
-    // Editor tabs are transient — exclude them from persistence
-    const persistableTabs = allTabs.filter(tab => tab.tabType !== 'editor');
+    // Local shells and dashboards restore directly from the workspace layout.
+    const persistableTabs = allTabs.filter(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && tab.tabType !== 'local-terminal');
     if (persistableTabs.length > 0) {
       const activeConnections = persistableTabs.map((tab, index) => ({
         tabId: tab.id,
         connectionId: tab.id,
         order: index,
         originalConnectionId: tab.originalConnectionId,
-        tabType: tab.tabType,
+        tabType: tab.tabType as Exclude<TerminalTab['tabType'], 'dashboard' | 'local-terminal'>,
         protocol: tab.protocol,
       }));
       ActiveConnectionsManager.saveActiveConnections(activeConnections);
@@ -524,28 +629,9 @@ function AppContent() {
     }
   }, [allTabs]);
 
-  // SOCKS proxy state is event-driven: the backend emits
-  // `socks-proxies-changed` on every start/stop/cleanup, the store persists
-  // exactly on each change, and this init wires the module-level listener
-  // once (it outlives any panel mount, so persistence never gaps while the
-  // right sidebar is hidden).
-  useEffect(() => {
-    void initSocksProxyStore();
-  }, []);
-
-  // Restart the SOCKS proxies a connection had running when the previous
-  // session ended. Called right after its SSH session is re-established;
-  // individual failures warn but never block the restore.
-  const restoreSocksProxies = useCallback(async (connectionId: string, name: string) => {
-    for (const proxy of savedProxiesFor(connectionId)) {
-      const res = await startSocksProxy(connectionId, proxy.bind_address, proxy.bind_port);
-      if (res.ok) {
-        console.log(`[Restore] SOCKS proxy ${proxy.bind_address}:${proxy.bind_port} restored for ${name}`);
-      } else {
-        console.warn(`[Restore] SOCKS proxy ${proxy.bind_address}:${proxy.bind_port} failed for ${name}:`, res.error);
-      }
-    }
-  }, []);
+  // Keep runtime updates available even while the sidebar is unmounted.
+  // Previous live SOCKS listeners do not imply "start on connect".
+  useEffect(() => initForwardStore(), []);
 
   // One-time migration: encrypt any legacy plaintext secrets still sitting in
   // localStorage (from app versions before encrypted-at-rest storage). The
@@ -598,6 +684,58 @@ function AppContent() {
     })();
   }, []);
 
+  // Older SSH tabs may omit protocol. Never route unknown imports to SSH.
+  const checkProtocol = useCallback((protocol: string | undefined, tabProtocol?: string) => {
+    for (const value of [protocol, tabProtocol]) {
+      if (value !== undefined && !isSupportedProtocol(value)) {
+        notify.error(t('connectionDialog.unsupportedProtocol', { protocol: value }));
+        return false;
+      }
+    }
+    return true;
+  }, [t]);
+
+  // Stream sessions have no credential phase. A pending tab gives the user a
+  // way to cancel even while DNS or a serial device open is still in flight.
+  const connectStream = useCallback(async (
+    source: StreamSource, tabId: string, options: { existing?: boolean; originalConnectionId?: string } = {},
+  ): Promise<boolean> => {
+    const { name, protocol } = source;
+    const host = protocol === 'Serial' ? source.serialDevice ?? source.host : source.host;
+    const connection = { name, protocol, host, username: '', tabType: 'terminal' as const, terminalOnly: false };
+    if (options.existing) {
+      dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'pending' });
+      dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId, connection });
+    } else {
+      dispatch({ type: 'ADD_TAB', groupId: stateRef.current.activeGroupId, tab: {
+        ...connection, id: tabId, originalConnectionId: options.originalConnectionId,
+        connectionStatus: 'pending', reconnectCount: 0,
+      } });
+    }
+    setFailedPendingTabIds(prev => {
+      if (!prev.has(tabId)) return prev;
+      const next = new Set(prev);
+      next.delete(tabId);
+      return next;
+    });
+    try {
+      if (!await openTerminalStream(tabId, source)) return false;
+    } catch (error) {
+      setFailedPendingTabIds(prev => new Set(prev).add(tabId));
+      notify.error(t('app.connectionFailed'), {
+        description: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+    dispatch({ type: 'RECONNECT_TAB', tabId });
+    try {
+      ConnectionStorageManager.updateLastConnected(options.originalConnectionId ?? tabId);
+    } catch (error) {
+      console.warn('Unable to update the last connection time', error);
+    }
+    return true;
+  }, [dispatch, t]);
+
   // Reconnect one tab restored from the previous session. The tab already
   // exists in the restored layout, so this never ADD_TABs. On failure the tab
   // stays `pending` and is marked failed so its placeholder offers a Connect
@@ -610,20 +748,30 @@ function AppContent() {
 
     const connectionIdToLoad = tab.originalConnectionId || tab.id;
     const connectionData = ConnectionStorageManager.getConnection(connectionIdToLoad);
-    if (!connectionData) {
+    if (!connectionData || connectionData.protocol === 'WEB') {
       console.warn(`[Restore] Connection ${connectionIdToLoad} not found in storage`);
       markFailed();
       return false;
     }
+    if (!checkProtocol(connectionData.protocol, tab.protocol)) {
+      markFailed();
+      return false;
+    }
+    if (isStreamProtocol(connectionData.protocol)) {
+      if (tab.tabType === 'editor') return false;
+      return connectStream(connectionData, tab.id, { existing: true, originalConnectionId: tab.originalConnectionId });
+    }
+    if (isStreamProtocol(tab.protocol) || desktopTransportChanged(tab, connectionData.protocol)) {
+      // A saved profile changed transport since this tab was last used.
+      // Show the new identity and wait for an explicit Connect before login.
+      dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId: tab.id, connection: tabConnection(toConnectionConfig(connectionData)) });
+      markFailed();
+      return false;
+    }
 
-    // Decrypt stored secrets for the connect requests below (tunnel
-    // credentials included) so the credential check sees plaintext.
-    await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
-
-    if (!connectionHasCredentials(connectionData)) {
-      // Without stored credentials the tab cannot reconnect on its own; the
-      // Connect action on its placeholder opens the credentials dialog.
-      console.log(`[Restore] Connection ${connectionData.name} has no saved credentials`);
+    if (!await prepareSavedConnection(connectionData, false)) {
+      // Missing credentials and server-driven prompts both need an explicit Connect.
+      console.log(`[Restore] Connection ${connectionData.name} needs input`);
       markFailed();
       return false;
     }
@@ -674,9 +822,7 @@ function AppContent() {
           markFailed();
           return false;
         }
-        // SOCKS proxies ride on the SSH session: restart the ones this
-        // connection had running when the previous session ended.
-        await restoreSocksProxies(tab.id, connectionData.name);
+        if (liveTabIdsRef.current.has(tab.id)) startSavedForwards(tab.id, connectionData);
       }
 
       if (!tab.originalConnectionId) {
@@ -686,17 +832,22 @@ function AppContent() {
         type: 'UPDATE_TAB_STATUS',
         tabId: tab.id,
         status: isDesktop || isFileBrowser ? 'connected' : 'connecting',
-        ...(isDesktop ? { rdpResolution: connectionData.rdpResolution || 'fit' } : {}),
+        ...(isDesktop ? desktopTabDisplay(connectionData) : {}),
+        terminalOnly: !isDesktop && !isFileBrowser && !!connectionData.terminalOnly,
       });
       return true;
     } catch (error) {
-      cancelSshConnect(tab.id);
-      void invoke('ssh_cancel_connect', { connection_id: tab.id }).catch(() => {});
+      if (isDesktop) {
+        void invoke('desktop_disconnect', { connectionId: tab.id }).catch(() => {});
+      } else {
+        cancelSshConnect(tab.id);
+        void invoke('ssh_cancel_connect', { connection_id: tab.id }).catch(() => {});
+      }
       console.error(`[Restore] Error restoring connection ${connectionData.name}:`, error);
       markFailed();
       return false;
     }
-  }, [dispatch, restoreSocksProxies]);
+  }, [dispatch, checkProtocol, connectStream]);
 
   // Chrome-style lazy restore: a background tab from the previous session
   // reconnects the first time it becomes the active tab, not at startup.
@@ -788,7 +939,7 @@ function AppContent() {
       const lazy = new Set<string>();
       for (const activeConn of [...activeConnections].sort((a, b) => a.order - b.order)) {
         const tab = tabsById.get(activeConn.connectionId);
-        if (!tab) {
+        if (!tab || tab.tabType === 'dashboard' || tab.tabType === 'local-terminal') {
           console.warn(`[Restore] No restored tab for ${activeConn.connectionId}; skipping`);
           continue;
         }
@@ -908,6 +1059,40 @@ function AppContent() {
     setSelectedConnection(connection);
   };
 
+  // All interactive desktop opens share the same request and error handling.
+  // Only the saved connection ID is reused. Each duplicate owns its socket.
+  const connectDesktopTab = useCallback(async (
+    source: ConnectionData | ConnectionConfig, tabId: string, addToGroup?: string,
+  ): Promise<boolean> => {
+    const { name, host, username, protocol } = source;
+    const display = desktopTabDisplay(source);
+    if (addToGroup) {
+      if (!stateRef.current.groups[addToGroup]) return false;
+      dispatch({ type: 'ADD_TAB', groupId: addToGroup, tab: {
+        name, host, username, protocol, ...display, id: tabId, tabType: 'desktop',
+        originalConnectionId: source.id === tabId ? undefined : source.id,
+        connectionStatus: 'connecting', reconnectCount: 0,
+      } });
+    } else {
+      dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId, connection: { name, host, username, protocol, tabType: 'desktop' } });
+      dispatch({ type: 'RECONNECT_TAB', tabId });
+    }
+    try {
+      await desktopConnect({ connectionId: tabId, request: buildDesktopConnectRequest(source) });
+      ConnectionStorageManager.updateLastConnected(source.id || tabId);
+      dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', ...display });
+      return true;
+    } catch (error) {
+      dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'disconnected' });
+      if (!(error instanceof DesktopConnectCancelledError)) {
+        notify.error(t('app.connectionFailed'), {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return false;
+    }
+  }, [dispatch, t]);
+
   const handleConnectionConnect = async (connection: ConnectionNode) => {
     if (connection.type === 'connection') {
       setSelectedConnection(connection);
@@ -917,18 +1102,19 @@ function AppContent() {
       // disconnected. This guarantees a fresh TCP connection with the latest config.
       const connectionData = ConnectionStorageManager.getConnection(connection.id);
       if (!connectionData) return;
+      if (connectionData.protocol === 'WEB') return openWeb(connectionData.id);
+      if (!checkProtocol(connectionData.protocol)) return;
+      if (isStreamProtocol(connectionData.protocol)) {
+        await connectStream(connectionData, nextDuplicateId(connection.id), { originalConnectionId: connection.id });
+        return;
+      }
 
-      // Decrypt stored secrets for the connect requests below.
-      await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
+      const hasCredentials = await prepareSavedConnection(connectionData);
 
       const isSftp = connectionData.protocol === 'SFTP';
       const isFtp = connectionData.protocol === 'FTP';
       const isFileBrowser = isSftp || isFtp;
-      const isDesktop = connectionData.protocol === 'RDP' || connectionData.protocol === 'VNC';
-
-      // A blank password is still a valid credential — hosts that allow
-      // passwordless login must connect directly instead of opening the dialog.
-      const hasCredentials = connectionHasCredentials(connectionData);
+      const isDesktop = isDesktopProtocol(connectionData.protocol);
 
       if (!hasCredentials) {
         setEditingConnection(toConnectionConfig(connectionData));
@@ -970,37 +1156,17 @@ function AppContent() {
         } catch (error) {
           dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'disconnected' });
           if (error instanceof SshConnectionError && error.result.cancelled) return;
+          if (error instanceof SshConnectionError && error.result.missing_managed_key_id && liveTabIdsRef.current.has(sessionId)) {
+            setEditingConnection(toConnectionConfig(connectionData));
+            setPendingConnectionId(connection.id);
+            setConnectionDialogOpen(true);
+          }
           notify.error(t('app.connectionFailed'), {
             description: error instanceof Error ? error.message : String(error),
           });
         }
       } else if (isDesktop) {
-        // RDP/VNC connect flow
-        const newTab: TerminalTab = {
-          id: sessionId,
-          name: connectionData.name,
-          tabType: 'desktop',
-          rdpResolution: connectionData.rdpResolution || 'fit',
-          protocol: connectionData.protocol,
-          host: connectionData.host,
-          username: connectionData.username,
-          originalConnectionId: connection.id,
-          connectionStatus: 'connecting',
-          reconnectCount: 0,
-        };
-        dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
-
-        try {
-          await desktopConnect({ connectionId: sessionId, request: buildDesktopConnectRequest(connectionData) });
-          ConnectionStorageManager.updateLastConnected(connection.id);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'connected' });
-        } catch (error) {
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'disconnected' });
-          if (error instanceof DesktopConnectCancelledError) return;
-          notify.error(t('app.connectionFailed'), {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        await connectDesktopTab(connectionData, sessionId, state.activeGroupId);
       } else {
         // SSH connect flow — create a placeholder tab first (shows "Waiting for
         // connection..." so the user knows something is happening), then ssh_connect.
@@ -1011,6 +1177,7 @@ function AppContent() {
         const newTab: TerminalTab = {
           id: sessionId,
           name: connectionData.name,
+          terminalOnly: connectionData.terminalOnly,
           protocol: connectionData.protocol,
           host: connectionData.host,
           username: connectionData.username,
@@ -1033,6 +1200,7 @@ function AppContent() {
               void invoke('ssh_disconnect', { connection_id: sessionId }).catch(() => {});
               return;
             }
+            startSavedForwards(sessionId, connectionData);
             ConnectionStorageManager.updateLastConnected(connection.id);
             // Switch to 'connecting' — this mounts PtyTerminal which opens WebSocket
             // and sends StartPty. The backend SSH session is ready by now.
@@ -1092,32 +1260,64 @@ function AppContent() {
     setConnectionInitialFolder(folderPathFromArg(folderPath));
     setConnectionDialogOpen(true);
     setEditingConnection(null);
+    setEditingWebConnection(null);
     setPendingConnectionId(null);
     setPendingReconnectTabId(null);
   }, []);
 
+  const openLocalTerminal = useCallback((groupId = stateRef.current.activeGroupId) => {
+    const tab: TerminalTab = {
+      id: nextDuplicateId('local:session'),
+      name: '',
+      tabType: 'local-terminal',
+      connectionStatus: 'pending',
+      reconnectCount: 0,
+    };
+    dispatch({ type: 'ACTIVATE_GROUP', groupId });
+    dispatch({ type: 'ADD_TAB', groupId, tab });
+  }, [dispatch]);
+
   const handleDuplicateTab = useCallback(async (tabId: string) => {
     const tabToDuplicate = allTabs.find(tab => tab.id === tabId);
-    if (!tabToDuplicate || tabToDuplicate.tabType === 'editor') return;
+    if (!tabToDuplicate || tabToDuplicate.tabType === 'editor' || tabToDuplicate.tabType === 'dashboard') return;
 
+    if (tabToDuplicate.tabType === 'local-terminal') {
+      openLocalTerminal(stateRef.current.tabToGroupMap[tabId]);
+      return;
+    }
     const originalConnectionId = tabToDuplicate.originalConnectionId || tabId;
     const connectionData = ConnectionStorageManager.getConnection(originalConnectionId);
-    if (!connectionData) {
+    const stream = getStreamSource(tabId, connectionData);
+    if (stream) {
+      await connectStream(stream, nextDuplicateId(originalConnectionId), { originalConnectionId });
+      return;
+    }
+    if (!connectionData || connectionData.protocol === 'WEB' || isStreamProtocol(tabToDuplicate.protocol)) {
       notify.error(t('app.cannotDuplicate'), {
         description: t('app.cannotDuplicateDesc'),
       });
       return;
     }
+    if (!checkProtocol(connectionData.protocol, tabToDuplicate.protocol)) return;
 
-    // Decrypt stored secrets for the connect requests below.
-    await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
+    const hasCredentials = await prepareSavedConnection(connectionData);
+    if (isDesktopProtocol(connectionData.protocol)) {
+      const groupId = stateRef.current.tabToGroupMap[tabId];
+      if (!groupId) return;
+      if (!hasCredentials) {
+        setEditingConnection(toConnectionConfig(connectionData));
+        setPendingConnectionId(originalConnectionId);
+        setPendingReconnectTabId(null);
+        setConnectionDialogOpen(true);
+        return;
+      }
+      await connectDesktopTab(connectionData, nextDuplicateId(originalConnectionId), groupId);
+      return;
+    }
 
     const isSftp = tabToDuplicate.protocol === 'SFTP' || connectionData.protocol === 'SFTP';
     const isFtp = tabToDuplicate.protocol === 'FTP' || connectionData.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
-
-    // A blank password is still a valid credential (passwordless SSH hosts).
-    const hasCredentials = connectionHasCredentials(connectionData);
 
     if (!hasCredentials) {
       notify.error(t('app.cannotDuplicate'), {
@@ -1168,9 +1368,16 @@ function AppContent() {
         const result = await sshConnect(buildSshConnectRequest(duplicateId, connectionData));
 
         if (result.success) {
+          // A slow duplicate can finish after the source split was closed.
+          if (!stateRef.current.tabToGroupMap[tabId]) {
+            await invoke('ssh_disconnect', { connection_id: duplicateId });
+            return;
+          }
+          startSavedForwards(duplicateId, connectionData);
           const duplicatedTab: TerminalTab = {
             id: duplicateId,
             name: tabToDuplicate.name,
+            terminalOnly: connectionData.terminalOnly,
             protocol: tabToDuplicate.protocol,
             host: tabToDuplicate.host,
             username: tabToDuplicate.username,
@@ -1179,7 +1386,7 @@ function AppContent() {
             reconnectCount: 0,
           };
 
-          dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: duplicatedTab });
+          dispatch({ type: 'ADD_TAB', groupId: stateRef.current.tabToGroupMap[tabId], tab: duplicatedTab });
 
           notify.success(t('app.tabDuplicated'), {
             description: t('app.tabDuplicatedDesc', { name: tabToDuplicate.name }),
@@ -1196,7 +1403,7 @@ function AppContent() {
         description: error instanceof Error ? error.message : t('app.duplicationErrorDesc'),
       });
     }
-  }, [allTabs, state.activeGroupId, dispatch, t]);
+  }, [allTabs, state.activeGroupId, dispatch, t, openLocalTerminal, checkProtocol, connectStream, connectDesktopTab]);
 
   // Automatic full-reconnect retry
   //
@@ -1221,8 +1428,20 @@ function AppContent() {
 
   const runReconnect = useCallback(async (tabId: string, automatic = false) => {
     const tabToReconnect = allTabs.find(tab => tab.id === tabId);
-    if (!tabToReconnect) {
+    if (!tabToReconnect || tabToReconnect.tabType === 'dashboard') {
       clearReconnectRetry(tabId);
+      return;
+    }
+
+    if (tabToReconnect.tabType === 'local-terminal') {
+      if (!automatic && tabToReconnect.connectionStatus === 'disconnected') {
+        try {
+          await closeLocalShell(tabId);
+          dispatch({ type: 'RECONNECT_TAB', tabId });
+        } catch (error) {
+          notify.error(t('localShell.closeFailed'), { description: String(error) });
+        }
+      }
       return;
     }
 
@@ -1239,23 +1458,33 @@ function AppContent() {
 
     const originalConnectionId = tabToReconnect.originalConnectionId || tabId;
     const connectionData = ConnectionStorageManager.getConnection(originalConnectionId);
-    if (!connectionData) {
+    const stream = getStreamSource(tabId, connectionData);
+    if (stream) {
+      clearReconnectRetry(tabId);
+      if (tabToReconnect.tabType === 'editor') return;
+      if (!isStreamProtocol(tabToReconnect.protocol)) {
+        disconnectTabBackend(tabToReconnect, allTabs.filter(tab => tab.id !== tabId), new Set());
+      }
+      await connectStream(stream, tabId, { existing: true, originalConnectionId: tabToReconnect.originalConnectionId });
+      return;
+    }
+    if (!connectionData || connectionData.protocol === 'WEB' || isStreamProtocol(tabToReconnect.protocol)) {
       clearReconnectRetry(tabId);
       notify.error(t('app.cannotReconnect'), {
         description: t('app.cannotReconnectDesc'),
       });
       return;
     }
+    if (!checkProtocol(connectionData.protocol, tabToReconnect.protocol)) {
+      clearReconnectRetry(tabId);
+      return;
+    }
 
-    // Decrypt stored secrets for the connect requests below.
-    await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
+    const hasCredentials = await prepareSavedConnection(connectionData, !automatic);
 
     const isSftp = tabToReconnect.protocol === 'SFTP' || connectionData.protocol === 'SFTP';
     const isFtp = tabToReconnect.protocol === 'FTP' || connectionData.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
-
-    // A blank password is still a valid credential (passwordless SSH hosts).
-    const hasCredentials = connectionHasCredentials(connectionData);
 
     if (!hasCredentials) {
       clearReconnectRetry(tabId);
@@ -1264,9 +1493,9 @@ function AppContent() {
         setFailedPendingTabIds(prev => new Set(prev).add(tabId));
         return;
       }
-      notify.error(t('app.cannotReconnect'), {
-        description: t('app.noCredentialsDesc'),
-      });
+      if (!connectionData.askForPassword) {
+        notify.error(t('app.cannotReconnect'), { description: t('app.noCredentialsDesc') });
+      }
       setEditingConnection(toConnectionConfig(connectionData));
       setPendingConnectionId(originalConnectionId);
       setPendingReconnectTabId(tabId);
@@ -1274,8 +1503,11 @@ function AppContent() {
       return;
     }
 
-    const isDesktop = tabToReconnect.tabType === 'desktop' ||
-      connectionData.protocol === 'RDP' || connectionData.protocol === 'VNC';
+    const isDesktop = isDesktopProtocol(connectionData.protocol);
+    if (desktopTransportChanged(tabToReconnect, connectionData.protocol)) {
+      disconnectTabBackend(tabToReconnect, allTabs.filter(tab => tab.id !== tabId), new Set());
+      dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId, connection: tabConnection(toConnectionConfig(connectionData)) });
+    }
 
     // A `pending` tab has no terminal mounted (a connect still in flight).
     // Keep it pending while the backend session is established: dispatching
@@ -1318,7 +1550,7 @@ function AppContent() {
         if (!tabToReconnect.originalConnectionId) {
           ConnectionStorageManager.updateLastConnected(originalConnectionId);
         }
-        dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', rdpResolution: connectionData.rdpResolution || 'fit' });
+        dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', ...desktopTabDisplay(connectionData) });
         notify.success(t('app.reconnected'), {
           description: t('app.reconnectedDesc', { name: tabToReconnect.name }),
         });
@@ -1360,20 +1592,22 @@ function AppContent() {
         const result = await sshConnect(buildSshConnectRequest(tabId, connectionData), { interactive: !automatic });
 
         if (result.success) {
+          if (liveTabIdsRef.current.has(tabId)) startSavedForwards(tabId, connectionData);
           clearReconnectRetry(tabId);
           if (!tabToReconnect.originalConnectionId) {
             ConnectionStorageManager.updateLastConnected(originalConnectionId);
           }
           // Remount PtyTerminal so it opens a fresh WebSocket/PTY on the
           // newly re-established SSH connection.
-          dispatch({ type: 'RECONNECT_TAB', tabId });
+          dispatch({ type: 'RECONNECT_TAB', tabId, terminalOnly: !!connectionData.terminalOnly });
           notify.success(t('app.reconnected'), {
             description: t('app.reconnectedDesc', { name: tabToReconnect.name }),
           });
         } else {
           // Decisions belong to an explicit user attempt. Cancellation and
           // unattended challenges must never schedule another prompt/retry.
-          if (result.cancelled || result.auth_required || result.host_key_changed) {
+          if (result.cancelled || result.needs_input || result.auth_required || result.host_key_changed || result.missing_managed_key_id) {
+            if (result.missing_managed_key_id && !automatic) notify.error(t('managedKeys.missing', { id: result.missing_managed_key_id }));
             clearReconnectRetry(tabId);
             dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'pending' });
             failPending();
@@ -1409,7 +1643,8 @@ function AppContent() {
       }
     } catch (error) {
       if (error instanceof SshConnectionError &&
-          (error.result.cancelled || error.result.auth_required || error.result.host_key_changed)) {
+          (error.result.cancelled || error.result.auth_required || error.result.host_key_changed || error.result.missing_managed_key_id)) {
+        if (error.result.missing_managed_key_id && !automatic) notify.error(error.message);
         clearReconnectRetry(tabId);
         dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'pending' });
         failPending();
@@ -1427,7 +1662,7 @@ function AppContent() {
         description: error instanceof Error ? error.message : t('app.reconnectionErrorDesc'),
       });
     }
-  }, [allTabs, dispatch, t, clearReconnectRetry]);
+  }, [allTabs, dispatch, t, clearReconnectRetry, checkProtocol, connectStream, disconnectTabBackend]);
 
   // A double-click on a placeholder's Connect button (or a retry timer
   // firing while a manual reconnect is still running) would start two
@@ -1451,7 +1686,7 @@ function AppContent() {
   // session so the user can re-attach to it later.
   const handleDetachTab = useCallback((tabId: string) => {
     const tab = allTabs.find(t => t.id === tabId);
-    if (!tab) return;
+    if (!tab || !isSshTerminalTab(tab)) return;
 
     // If the tab-bar context menu initiated this, the PtyTerminal itself hasn't
     // sent the Detach WS message yet — ask the mounted terminal to do so.
@@ -1463,6 +1698,7 @@ function AppContent() {
       return [...prev, {
         connectionId: tabId,
         name: tab.name,
+        terminalOnly: tab.terminalOnly,
         host: tab.host,
         username: tab.username,
         protocol: tab.protocol || 'SSH',
@@ -1497,6 +1733,7 @@ function AppContent() {
         connection_id: session.connectionId,
       });
       if (!alive) {
+        forgetForwardSession(session.connectionId);
         setDetachedSessions(prev => prev.filter(s => s.connectionId !== session.connectionId));
         notify.error(t('app.detachedSessionExpired'), {
           description: t('app.detachedSessionExpiredDesc', { name: session.name }),
@@ -1514,6 +1751,7 @@ function AppContent() {
       host: session.host,
       username: session.username,
       originalConnectionId: session.originalConnectionId,
+      terminalOnly: session.terminalOnly,
       connectionStatus: 'connecting',
       reconnectCount: 0,
     };
@@ -1538,6 +1776,7 @@ function AppContent() {
     setDetachedSessions(prev => prev.filter(s => s.connectionId !== connectionId));
     try {
       await invoke('close_detached_session', { connection_id: connectionId });
+      forgetForwardSession(connectionId);
       notify.success(t('app.detachedSessionClosed'));
     } catch (error) {
       notify.error(t('app.detachedSessionCloseFailed'), {
@@ -1609,7 +1848,7 @@ function AppContent() {
         dispatch({
           type: 'OPEN_EDITOR_TAB', groupId, activate: false,
           tab: createEditorTab({
-            connectionId: owner.id, name: owner.name, host: owner.host,
+            connectionId: owner.id, savedConnectionId: owner.originalConnectionId ?? owner.id, name: owner.name, host: owner.host,
             username: owner.username, status: 'disconnected',
           }, entry.filePath, entry.fileName),
         });
@@ -1619,6 +1858,7 @@ function AppContent() {
   }, [dispatch]);
 
   const handleConnectionDialogConnect = useCallback(async (config: ConnectionConfig) => {
+    if (!checkProtocol(config.protocol)) return;
     const tabId = config.id || `connection-${Date.now()}`;
     const isSftp = config.protocol === 'SFTP';
     const isFtp = config.protocol === 'FTP';
@@ -1626,11 +1866,20 @@ function AppContent() {
     const isDesktop = isDesktopProtocol(config.protocol);
 
     // Check if a tab with this ID already exists in any group
-    const existingTab = allTabs.find(tab => tab.id === tabId);
+    const current = stateRef.current;
+    const existingTab = current.tabToGroupMap[tabId];
 
+    if (isStreamProtocol(config.protocol)) {
+      await connectStream(config, tabId, { existing: !!existingTab });
+      return;
+    }
+
+    // Both the new-connection dialog and quick connect arrive here after
+    // authenticating. Existing-tab activation alone bypasses this callback.
+    startSavedForwards(tabId, config);
     if (existingTab) {
       // Tab exists - activate it and update status
-      for (const group of Object.values(state.groups)) {
+      for (const group of Object.values(current.groups)) {
         if (group.tabs.some(t => t.id === tabId)) {
           dispatch({ type: 'ACTIVATE_GROUP', groupId: group.id });
           dispatch({ type: 'ACTIVATE_TAB', groupId: group.id, tabId });
@@ -1657,53 +1906,19 @@ function AppContent() {
           });
         }
       } else if (isDesktop) {
-        // RDP/VNC reconnect flow
-        try {
-          await desktopConnect({ connectionId: tabId, request: buildDesktopConnectRequest(config) });
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', rdpResolution: config.rdpResolution || 'fit' });
-        } catch (error) {
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'disconnected' });
-          if (error instanceof DesktopConnectCancelledError) return;
-          notify.error(t('app.connectionFailed'), {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        return connectDesktopTab(config, tabId);
       } else {
-        // SSH / Telnet / Raw / Serial reconnect. The backend SSH session was
+        // SSH reconnect. The backend SSH session was
         // already (re-)established by the dialog's own ssh_connect invoke, so
         // remount PtyTerminal to open a fresh WebSocket/PTY session on it.
         // (RECONNECT_TAB increments reconnectCount, changing PtyTerminal's key
         // in terminal-tab-portals so it remounts; the tab status self-heals to
         // 'connected' once the new PTY session reports ready.)
-        dispatch({ type: 'RECONNECT_TAB', tabId });
+        dispatch({ type: 'RECONNECT_TAB', tabId, terminalOnly: !!config.terminalOnly });
       }
     } else {
       if (isDesktop) {
-        // For RDP/VNC: create desktop tab and connect
-        const newTab: TerminalTab = {
-          id: tabId,
-          name: config.name,
-          tabType: 'desktop',
-          rdpResolution: config.rdpResolution || 'fit',
-          protocol: config.protocol,
-          host: config.host,
-          username: config.username,
-          connectionStatus: 'connecting',
-          reconnectCount: 0,
-        };
-        dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
-
-        try {
-          await desktopConnect({ connectionId: tabId, request: buildDesktopConnectRequest(config) });
-          ConnectionStorageManager.updateLastConnected(config.id || tabId);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'connected', rdpResolution: config.rdpResolution || 'fit' });
-        } catch (error) {
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId, status: 'disconnected' });
-          if (error instanceof DesktopConnectCancelledError) return;
-          notify.error(t('app.connectionFailed'), {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        return connectDesktopTab(config, tabId, current.activeGroupId);
       } else if (isFileBrowser) {
         // For SFTP/FTP: connect first, then add file-browser tab
         const newTab: TerminalTab = {
@@ -1716,7 +1931,7 @@ function AppContent() {
           connectionStatus: 'connecting',
           reconnectCount: 0,
         };
-        dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
+        dispatch({ type: 'ADD_TAB', groupId: current.activeGroupId, tab: newTab });
 
         try {
           if (isSftp) {
@@ -1735,22 +1950,24 @@ function AppContent() {
           });
         }
       } else {
-        // SSH/Telnet: create terminal tab (existing behavior)
+        // SSH: create a terminal tab
         const newTab: TerminalTab = {
           id: tabId,
           name: config.name,
+          terminalOnly: config.terminalOnly,
           protocol: config.protocol,
           host: config.host,
           username: config.username,
           connectionStatus: 'connecting',
           reconnectCount: 0,
         };
-        dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
+        dispatch({ type: 'ADD_TAB', groupId: current.activeGroupId, tab: newTab });
       }
     }
-  }, [allTabs, state.groups, state.activeGroupId, dispatch, t]);
+  }, [dispatch, t, checkProtocol, connectStream, connectDesktopTab]);
 
   const handleOpenSettings = useCallback(() => {
+    setShowLocalShellSettings(false);
     setSettingsModalOpen(true);
   }, []);
 
@@ -1759,9 +1976,10 @@ function AppContent() {
     ...splitViewShortcuts,
     ...createCommandShortcuts({
       newSession: () => handleNewTab(),
+      newLocalTerminal: () => openLocalTerminal(),
       openSettings: handleOpenSettings,
       duplicateSession: () => { if (activeTab) void handleDuplicateTab(activeTab.id); },
-      reconnect: () => { if (activeTab && activeTab.tabType !== 'editor') void handleReconnect(activeTab.id); },
+      reconnect: () => { if (activeTab && activeTab.tabType !== 'editor' && activeTab.tabType !== 'dashboard') void handleReconnect(activeTab.id); },
     }, shortcutBindings),
   ]);
 
@@ -1789,9 +2007,13 @@ function AppContent() {
 
   // Open settings requested from below App-level state (empty terminal group welcome screen)
   useEffect(() => {
-    window.addEventListener(OPEN_SETTINGS_EVENT, handleOpenSettings);
-    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, handleOpenSettings);
-  }, [handleOpenSettings]);
+    const openRequestedSettings = (event: Event) => {
+      setShowLocalShellSettings((event as CustomEvent<unknown>).detail === 'local-shell');
+      setSettingsModalOpen(true);
+    };
+    window.addEventListener(OPEN_SETTINGS_EVENT, openRequestedSettings);
+    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, openRequestedSettings);
+  }, []);
 
   // Listen for native macOS menu events forwarded by Rust via app.emit("menu-action", id)
   useEffect(() => {
@@ -1818,7 +2040,9 @@ function AppContent() {
     if (connection.type === 'connection') {
       const connectionData = ConnectionStorageManager.getConnection(connection.id);
       if (connectionData) {
-        setEditingConnection(toConnectionConfig(connectionData));
+        const web = connectionData.protocol === 'WEB';
+        setEditingWebConnection(web ? connectionData : null);
+        setEditingConnection(web ? null : toConnectionConfig(connectionData));
         setConnectionDialogOpen(true);
         setPendingConnectionId(null);
         setPendingReconnectTabId(null);
@@ -1830,34 +2054,36 @@ function AppContent() {
     }
   }, [t]);
 
+  useEffect(() => {
+    const editConnection = (event: Event) => {
+      const id: unknown = (event as CustomEvent).detail;
+      if (typeof id === 'string') handleEditConnection({ id, name: '', type: 'connection' });
+    };
+    const newConnection = () => handleNewTab();
+    window.addEventListener(DASHBOARD_EDIT_CONNECTION_EVENT, editConnection);
+    window.addEventListener(DASHBOARD_NEW_CONNECTION_EVENT, newConnection);
+    return () => {
+      window.removeEventListener(DASHBOARD_EDIT_CONNECTION_EVENT, editConnection);
+      window.removeEventListener(DASHBOARD_NEW_CONNECTION_EVENT, newConnection);
+    };
+  }, [handleEditConnection, handleNewTab]);
+
   const handleSaveConnection = useCallback(async (config: ConnectionConfig) => {
-    if (!config.id) return;
+    if (!config.id || !checkProtocol(config.protocol)) return;
 
-    // A blank secret on a saved connection means "keep the stored secret" —
-    // decrypt the stored values so the connect requests below carry the real
-    // values (covers the password, tunnel credentials, etc.).
-    if (CONNECT_SECRET_FIELDS.some((f) => !config[f])) {
-      const stored = ConnectionStorageManager.getConnection(config.id);
-      if (stored) {
-        const withSecrets: Record<string, unknown> = { ...stored };
-        await openConnectionSecrets(withSecrets);
-        const previousHops = (withSecrets.jumpHosts as ConnectionConfig['jumpHosts']) ?? [];
-        config.jumpHosts = config.jumpHosts?.map(hop => {
-          const previous = previousHops.find(h => h.host === hop.host && h.port === hop.port && h.username === hop.username);
-          return { ...hop, password: hop.password || previous?.password || (hop.authMethod === 'password' ? '' : undefined), passphrase: hop.passphrase || previous?.passphrase };
-        });
-        for (const f of CONNECT_SECRET_FIELDS) {
-          if (!config[f] && typeof withSecrets[f] === 'string' && withSecrets[f]) {
-            (config as unknown as Record<string, unknown>)[f] = withSecrets[f];
-          }
-        }
-      }
-    }
-
-    // Update any open tab name for this connection
+    // Editor tabs share the saved connection identity, but their names are filenames.
     for (const group of Object.values(state.groups)) {
       for (const tab of group.tabs) {
-        if (tab.id === config.id || tab.originalConnectionId === config.id) {
+        if (tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && (tab.id === config.id || tab.originalConnectionId === config.id)) {
+          // Only migrate inactive placeholders. A pending tab can also be an
+          // in-flight connection that still owns its original transport.
+          if (tab.connectionStatus === 'pending' && tab.protocol !== config.protocol &&
+              (failedPendingTabIds.has(tab.id) || lazyRestoreTabIdsRef.current.has(tab.id)) &&
+              (isStreamProtocol(tab.protocol) || isStreamProtocol(config.protocol))) {
+            if (isStreamProtocol(tab.protocol)) await closeTerminalStream(tab.id);
+            dispatch({ type: 'UPDATE_TAB_CONNECTION', tabId: tab.id, connection: tabConnection(config) });
+            continue;
+          }
           dispatch({ type: 'UPDATE_TAB_NAME', tabId: tab.id, name: config.name });
         }
       }
@@ -1875,12 +2101,42 @@ function AppContent() {
       // exact tab that opened the dialog: a primary tab has no
       // originalConnectionId, and several duplicates would be ambiguous.
       const pendingTab =
-        (targetTabId ? allTabs.find(tab => tab.id === targetTabId) : undefined) ??
+        (targetTabId ? allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' && tab.id === targetTabId) : undefined) ??
         allTabs.find(tab =>
+          !isDesktopProtocol(config.protocol) && tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
           tab.originalConnectionId === config.id &&
           (tab.connectionStatus === 'disconnected' || tab.connectionStatus === 'pending')
         );
       const sessionId = pendingTab ? pendingTab.id : nextDuplicateId(config.id);
+
+      if (isStreamProtocol(config.protocol)) {
+        await connectStream(config, sessionId, { existing: !!pendingTab, originalConnectionId: config.id });
+        return;
+      }
+
+      // Only a pending login needs secrets. Read the freshly saved links so
+      // a rotation made in the nested manager takes effect immediately. An
+      // ask-every-time password lives only in the submitting form.
+      const stored = ConnectionStorageManager.getConnection(config.id);
+      if (!stored || (config.askForPassword && !config.password)) return;
+      const connect = { ...config };
+      for (const field of CONNECT_SECRET_FIELDS) {
+        if (!connect[field] && stored[field] && !(field === 'password' && config.askForPassword)) {
+          connect[field] = stored[field];
+        }
+      }
+      connect.jumpHosts = config.jumpHosts?.map(hop => {
+        const previous = stored.jumpHosts?.find(h => h.host === hop.host && h.port === hop.port && h.username === hop.username);
+        return { ...hop, password: hop.password || previous?.password || (hop.authMethod === 'password' ? '' : undefined),
+          passphrase: hop.passphrase || previous?.passphrase };
+      });
+      try {
+        await openConnectionSecrets(connect);
+      } catch (error) {
+        notify.error(error instanceof Error ? error.message : t('sharedCredentials.unavailable'));
+        return;
+      }
+      Object.assign(config, connect);
 
       const isSftp = config.protocol === 'SFTP';
       const isFtp = config.protocol === 'FTP';
@@ -1888,36 +2144,7 @@ function AppContent() {
       const isDesktop = isDesktopProtocol(config.protocol);
 
       if (isDesktop) {
-        if (!pendingTab) {
-          const newTab: TerminalTab = {
-            id: sessionId,
-            name: config.name,
-            tabType: 'desktop',
-            rdpResolution: config.rdpResolution || 'fit',
-            protocol: config.protocol,
-            host: config.host,
-            username: config.username,
-            originalConnectionId: config.id,
-            connectionStatus: 'connecting',
-            reconnectCount: 0,
-          };
-          dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
-        } else {
-          dispatch({ type: 'UPDATE_TAB_NAME', tabId: sessionId, name: config.name });
-          dispatch({ type: 'RECONNECT_TAB', tabId: sessionId });
-        }
-
-        try {
-          await desktopConnect({ connectionId: sessionId, request: buildDesktopConnectRequest(config) });
-          ConnectionStorageManager.updateLastConnected(config.id);
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'connected', rdpResolution: config.rdpResolution || 'fit' });
-        } catch (error) {
-          dispatch({ type: 'UPDATE_TAB_STATUS', tabId: sessionId, status: 'disconnected' });
-          if (error instanceof DesktopConnectCancelledError) return;
-          notify.error(t('app.connectionFailed'), {
-            description: error instanceof Error ? error.message : String(error),
-          });
-        }
+        await connectDesktopTab(config, sessionId, pendingTab ? undefined : state.activeGroupId);
       } else if (isFileBrowser) {
         if (!pendingTab) {
           const newTab: TerminalTab = {
@@ -1955,11 +2182,16 @@ function AppContent() {
           });
         }
       } else {
-        // SSH / Telnet / Raw — connect then create/reuse tab
+        // SSH — connect then create/reuse tab
         try {
           const result = await sshConnect(buildSshConnectRequest(sessionId, config));
 
           if (result.success) {
+            if (pendingTab && !liveTabIdsRef.current.has(sessionId)) {
+              await invoke('ssh_disconnect', { connection_id: sessionId });
+              return;
+            }
+            startSavedForwards(sessionId, config);
             ConnectionStorageManager.updateLastConnected(config.id);
             if (pendingTab) {
               // Reuse existing tab — RECONNECT_TAB increments reconnectCount so
@@ -1967,7 +2199,7 @@ function AppContent() {
               // WebSocket + StartPty session. (UPDATE_TAB_STATUS alone would leave
               // the old terminal content showing.)
               dispatch({ type: 'UPDATE_TAB_NAME', tabId: sessionId, name: config.name });
-              dispatch({ type: 'RECONNECT_TAB', tabId: sessionId });
+              dispatch({ type: 'RECONNECT_TAB', tabId: sessionId, terminalOnly: !!config.terminalOnly });
               // A pending tab whose connect failed earlier is connected now.
               setFailedPendingTabIds(prev => {
                 if (!prev.has(sessionId)) return prev;
@@ -1980,6 +2212,7 @@ function AppContent() {
               const newTab: TerminalTab = {
                 id: sessionId,
                 name: config.name,
+                terminalOnly: config.terminalOnly,
                 protocol: config.protocol,
                 host: config.host,
                 username: config.username,
@@ -1987,7 +2220,7 @@ function AppContent() {
                 connectionStatus: 'connecting',
                 reconnectCount: 0,
               };
-              dispatch({ type: 'ADD_TAB', groupId: state.activeGroupId, tab: newTab });
+              dispatch({ type: 'ADD_TAB', groupId: stateRef.current.activeGroupId, tab: newTab });
             }
           } else if (!result.cancelled) {
             notify.error(t('app.connectionFailed'), {
@@ -2005,19 +2238,10 @@ function AppContent() {
         }
       }
     }
-  }, [state.groups, state.activeGroupId, allTabs, dispatch, t, pendingConnectionId, pendingReconnectTabId]);
+  }, [state.groups, state.activeGroupId, allTabs, dispatch, t, pendingConnectionId, pendingReconnectTabId, failedPendingTabIds, checkProtocol, connectStream, connectDesktopTab]);
 
   // Get recent connections for quick connect
-  const recentConnections = useMemo(() => {
-    return ConnectionStorageManager.getRecentConnections(8).map(connection => ({
-      id: connection.id,
-      name: connection.name,
-      host: connection.host,
-      username: connection.username,
-      port: connection.port,
-      lastConnected: connection.lastConnected,
-    }));
-  }, [allTabs]); // Refresh when tabs change (new connection made)
+  const recentConnections = useRecentConnections(8);
 
   // Quick connect handler. Guarded against double triggers (double-click on
   // a Recent Connections row): the existing-tab check below cannot see a
@@ -2025,8 +2249,13 @@ function AppContent() {
   // handshake — so without the guard two clicks race into two backend
   // connects for one id and two tabs sharing it.
   const runQuickConnect = useCallback(async (connectionId: string) => {
-    const existingTab = allTabs.find(tab => tab.id === connectionId || tab.originalConnectionId === connectionId);
+    const connectionData = ConnectionStorageManager.getConnection(connectionId);
+    if (connectionData?.protocol === 'WEB') return openWeb(connectionId);
+
+    const existingTab = allTabs.find(tab => tab.tabType !== 'editor' && tab.tabType !== 'dashboard' &&
+      (tab.id === connectionId || tab.originalConnectionId === connectionId));
     if (existingTab) {
+      if (!checkProtocol(existingTab.protocol)) return;
       handleTabSelect(existingTab.id);
       notify.info(t('app.alreadyConnected'), {
         description: t('app.alreadyConnectedDesc', { name: existingTab.name }),
@@ -2034,24 +2263,32 @@ function AppContent() {
       return;
     }
 
-    const connectionData = ConnectionStorageManager.getConnection(connectionId);
+    // A detached quick-connect terminal still owns its backend ID and
+    // listeners. Reattach it instead of replacing the live transport.
+    const detached = detachedSessions.find(session => session.connectionId === connectionId);
+    if (detached) {
+      await runReattachSession(detached);
+      return;
+    }
+
     if (!connectionData) {
       notify.error(t('app.connectionNotFound'), {
         description: t('app.connectionNotFoundDesc2'),
       });
       return;
     }
+    if (!checkProtocol(connectionData.protocol)) return;
+    if (isStreamProtocol(connectionData.protocol)) {
+      await connectStream(connectionData, connectionId);
+      return;
+    }
 
-    // Decrypt stored secrets for the connect requests below.
-    await openConnectionSecrets(connectionData as unknown as Record<string, unknown>);
+    const hasCredentials = await prepareSavedConnection(connectionData);
 
     const isSftp = connectionData.protocol === 'SFTP';
     const isFtp = connectionData.protocol === 'FTP';
     const isFileBrowser = isSftp || isFtp;
-    const isDesktop = connectionData.protocol === 'RDP' || connectionData.protocol === 'VNC';
-
-    // A blank password is still a valid credential (passwordless SSH hosts).
-    const hasCredentials = connectionHasCredentials(connectionData);
+    const isDesktop = isDesktopProtocol(connectionData.protocol);
 
     if (!hasCredentials) {
       setEditingConnection(toConnectionConfig(connectionData));
@@ -2064,7 +2301,7 @@ function AppContent() {
       // Route through handleConnectionDialogConnect which handles SFTP/FTP
       // and RDP/VNC (desktop tab + desktop_connect)
       const config: ConnectionConfig = toConnectionConfig(connectionData);
-      await handleConnectionDialogConnect(config);
+      if (await handleConnectionDialogConnect(config) === false) return;
       notify.success(t('app.quickConnected'), {
         description: t('app.quickConnectedDesc', { name: connectionData.name }),
       });
@@ -2103,7 +2340,7 @@ function AppContent() {
         });
       }
     }
-  }, [allTabs, handleTabSelect, handleConnectionDialogConnect, t]);
+  }, [allTabs, detachedSessions, runReattachSession, handleTabSelect, handleConnectionDialogConnect, openWeb, t, checkProtocol, connectStream]);
 
   const handleQuickConnect = useCallback(async (connectionId: string) => {
     if (!beginConnect(connectionId)) return;
@@ -2141,8 +2378,9 @@ function AppContent() {
   // Desktop tabs (RDP/VNC) also don't need right sidebar or bottom panel
   const isDesktopTab = activeTab?.tabType === 'desktop';
   // Keep the file list available while editing so users can open the next file.
-  const hideExtraPanels = isFileBrowserTab || isDesktopTab
-    || activeConnection?.protocol === 'SFTP' || activeConnection?.protocol === 'FTP';
+  const hideExtraPanels = activeSshTab?.terminalOnly || activeTab?.tabType === 'local-terminal' || isFileBrowserTab || isDesktopTab || activeTab?.tabType === 'dashboard'
+    || isStreamProtocol(activeConnection?.protocol) || activeConnection?.protocol === 'SFTP' || activeConnection?.protocol === 'FTP';
+  const showRightSidebar = layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels;
 
   return (
     <div
@@ -2161,12 +2399,15 @@ function AppContent() {
       {/* Web menu bar – on macOS shows only layout controls (native system menu handles File/Edit); on Windows/Linux shows full menus */}
       <MenuBar
         onNewConnection={() => { dispatchShortcutCommand('newSession'); }}
+        onRecentConnectionSelect={connection => void handleQuickConnect(connection.id)}
         onNewTab={() => { dispatchShortcutCommand('newSession'); }}
         onCloseConnection={() => { dispatchShortcutCommand('closeSession'); }}
         onNextTab={() => { dispatchShortcutCommand('nextTab'); }}
         onPreviousTab={() => { dispatchShortcutCommand('previousTab'); }}
         onCloneTab={() => { dispatchShortcutCommand('duplicateSession'); }}
-        onReconnect={() => { dispatchShortcutCommand('reconnect'); }}
+        onReconnect={activeTab?.tabType === 'local-terminal' && activeTab.connectionStatus !== 'disconnected'
+          ? undefined : () => { dispatchShortcutCommand('reconnect'); }}
+        hasActiveLocalShell={activeTab?.tabType === 'local-terminal'}
         hasActiveEditor={activeTab?.tabType === 'editor'}
         findCommand={activeTab?.tabType === 'editor' ? 'findInEditor' : activeTab?.tabType === 'file-browser' ? 'filterFiles' : 'findInTerminal'}
         onSaveConnection={() => { dispatchShortcutCommand('saveFile'); }}
@@ -2191,35 +2432,31 @@ function AppContent() {
         onToggleZenMode={toggleZenMode}
         onApplyPreset={applyPreset}
         leftSidebarVisible={layout.leftSidebarVisible}
-        rightSidebarVisible={layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels}
+        rightSidebarVisible={showRightSidebar}
         bottomPanelVisible={layout.bottomPanelVisible && !hideExtraPanels}
         zenMode={layout.zenMode}
       />
 
       <div className="relative z-10 flex-1 flex overflow-hidden">
-        <ResizablePanelGroup
-          direction="horizontal"
-          autoSaveId="r-shell-main-layout"
-          onLayout={handleHorizontalLayout}
-          // v4 keys saved layouts by panel combination; sidebars mount
-          // conditionally, so list exactly the panels rendered right now or
-          // hiding one overwrites the combination that includes it.
-          panelIds={[
-            ...(layout.leftSidebarVisible ? ['left-sidebar'] : []),
-            'main-content',
-            ...(layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels ? ['right-sidebar'] : []),
-          ]}
-        >
+        {/* The outer divider belongs to navigation. Changing terminal tabs only
+            changes the inner group's panels, so the navigation width stays put. */}
+        <ResizablePanelGroup id="workspace-layout" direction="horizontal" onLayout={handleNavigationLayout}>
           {/* Left Sidebar - Connection Manager */}
           {layout.leftSidebarVisible && (
             <>
               <ResizablePanel
                 id="left-sidebar"
                 order={1}
-                defaultSize={Math.max(layout.leftSidebarSize, leftSidebarMinSize)}
+                defaultSize={leftSidebarSize}
                 minSize={leftSidebarMinSize}
                 maxSize={35}
               >
+                <Tabs value={leftSidebarTab} onValueChange={setLeftSidebarTab} className="h-full min-h-0 min-w-0 flex flex-col gap-0 bg-sidebar @container/sidebar">
+                  <div className="p-2 border-b shrink-0"><TabsList aria-label={t('dashboard.workspaceSections')} className="grid w-full min-w-0 grid-cols-2 h-10">
+                    <TabsTrigger value="connections" className="min-w-0 px-1.5 text-xs gap-1.5" title={t('dashboard.connections')}><Server className="size-3.5 hidden @[260px]/sidebar:block" /><span className="truncate">{t('dashboard.connections')}</span></TabsTrigger>
+                    <TabsTrigger value="dashboards" className="min-w-0 px-1.5 text-xs gap-1.5" title={t('dashboard.title')}><LayoutDashboard className="size-3.5 hidden @[260px]/sidebar:block" /><span className="truncate">{t('dashboard.title')}</span></TabsTrigger>
+                  </TabsList></div>
+                  <TabsContent value="connections" forceMount className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden">
                 <ConnectionManager
                   onConnectionSelect={handleConnectionSelect}
                   onConnectionConnect={handleConnectionConnect}
@@ -2234,179 +2471,201 @@ function AppContent() {
                   onReattachSession={handleReattachSession}
                   onCloseDetachedSession={handleCloseDetachedSession}
                 />
-              </ResizablePanel>
-
-              <ResizableHandle />
-            </>
-          )}
-
-          {/* Main Content - Grid Renderer replaces ConnectionTabs + single terminal */}
-          <ResizablePanel
-            id="main-content"
-            order={2}
-            defaultSize={100 - (layout.leftSidebarVisible ? Math.max(layout.leftSidebarSize, leftSidebarMinSize) : 0) - ((layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels) ? Math.max(layout.rightSidebarSize, rightSidebarMinSize) : 0)}
-            minSize={30}
-          >
-            <div className="relative h-full flex flex-col">
-              <div className="flex min-h-0 flex-1 flex-col">
-                {showWelcomeInMainArea ? (
-                  <WelcomeScreen
-                    onNewConnection={handleNewTab}
-                    onOpenSettings={handleOpenSettings}
-                  />
-                ) : (
-                  <ResizablePanelGroup direction="vertical" className="flex-1" onLayout={handleVerticalLayout}>
-                    {/* Terminal Grid Panel */}
-                    <ResizablePanel id="terminal-grid" order={1} defaultSize={layout.bottomPanelVisible ? 70 : 100} minSize={30}>
-                      <TerminalCallbacksProvider value={{
-                        onDuplicateTab: handleDuplicateTab,
-                        onNewTab: handleNewTab,
-                        onReconnectTab: handleReconnect,
-                        closeTabShortcut: shortcutBindings.closeSession,
-                        onWorkingDirectoryChange: handleWorkingDirectoryChange,
-                        onCloseTab: handleCloseTab,
-                        onCloseAllTabs: handleCloseAllTabs,
-                        onCloseTabs: handleCloseTabs,
-                        onDetachTab: handleDetachTab,
-                        failedPendingTabIds,
-                      }}>
-                        <ErrorBoundary label={t('app.terminal')}>
-                          <GridRenderer node={state.gridLayout} path={[]} />
-                        </ErrorBoundary>
-                      </TerminalCallbacksProvider>
-                    </ResizablePanel>
-
-                    {layout.bottomPanelVisible && !hideExtraPanels && activeConnection && (
-                      <>
-                        <ResizableHandle />
-
-                        {/* File Browser Panel - uses activeConnection from context */}
-                        <ResizablePanel
-                          id="file-browser"
-                          order={2}
-                          defaultSize={layout.bottomPanelSize}
-                          minSize={20}
-                          maxSize={50}
-                        >
-                          <ErrorBoundary label={t('app.fileBrowser')}>
-                            <IntegratedFileBrowser
-                            connectionId={activeConnection.connectionId}
-                            host={activeConnection.host}
-                            isConnected={activeConnection.status === 'connected'}
-                            terminalWorkingDirectory={terminalWorkingDirectories[activeConnection.connectionId]}
-                            onClose={() => {}}
-                            onOpenInLogMonitor={handleOpenInLogMonitor}
-                            onOpenInEditor={handleOpenInEditor}
-                          />
-                          </ErrorBoundary>
-                        </ResizablePanel>
-                      </>
-                    )}
-                  </ResizablePanelGroup>
-                )}
-              </div>
-            </div>
-          </ResizablePanel>
-
-          {layout.rightSidebarVisible && hasAnyTabs && !hideExtraPanels && (
-            <>
-              <ResizableHandle />
-
-              {/* Right Sidebar - Monitor/Logs using activeConnection from context */}
-              <ResizablePanel
-                id="right-sidebar"
-                order={3}
-                defaultSize={Math.max(layout.rightSidebarSize, rightSidebarMinSize)}
-                minSize={rightSidebarMinSize}
-                maxSize={35}
-              >
-                <Tabs value={rightSidebar.active} onValueChange={rightSidebar.select} className="h-full min-w-0 flex flex-col bg-sidebar">
-                  <TabsList className="flex w-auto shrink-0 justify-start overflow-x-auto mx-2 mt-2">
-                    <TabsTrigger value="monitor" className="text-xs px-2">{t('app.monitor')}</TabsTrigger>
-                    <TabsTrigger value="logs" className="text-xs px-2">{t('app.logs')}</TabsTrigger>
-                    <TabsTrigger value="commands" className="text-xs px-2">{t('app.quickCommands')}</TabsTrigger>
-                    <TabsTrigger value="port-forwarding" className="text-xs px-2">{t('app.portForwarding')}</TabsTrigger>
-                  </TabsList>
-
-                  <div className="flex-1 mt-0 overflow-hidden relative">
-                    <TabsContent value="monitor" forceMount className="absolute inset-0 mt-0 data-[state=inactive]:hidden">
-                      <div className="h-full overflow-hidden px-1 py-2">
-                        {activeConnection && rightSidebar.mounted.has('monitor') ? (
-                          <ErrorBoundary label={t('app.systemMonitor')}>
-                            <SystemMonitor
-                              connectionId={activeConnection.connectionId}
-                              active={rightSidebar.active === 'monitor'}
-                            />
-                          </ErrorBoundary>
-                        ) : null}
-                      </div>
-                    </TabsContent>
-
-                    <TabsContent value="logs" forceMount className="absolute inset-0 mt-0 data-[state=inactive]:hidden">
-                      {activeConnection && rightSidebar.mounted.has('logs') ? (
-                        <ErrorBoundary label={t('app.logMonitor')}>
-                          <LogMonitor
-                            connectionId={activeConnection.connectionId}
-                            externalLogPath={externalLogPath}
-                            externalLogPathKey={externalLogPathKey}
-                            active={rightSidebar.active === 'logs'}
-                            connectionStatus={activeConnection.status}
-                          />
-                        </ErrorBoundary>
-                      ) : null}
-                    </TabsContent>
-
-                    <TabsContent value="commands" forceMount className="absolute inset-0 mt-0 data-[state=inactive]:hidden">
-                      <div className="h-full overflow-hidden px-1 py-2">
-                        {rightSidebar.mounted.has('commands') ? (
-                          <ErrorBoundary label={t('app.quickCommands')}>
-                            <QuickCommandsPanel activeTerminalId={activeTerminalId} />
-                          </ErrorBoundary>
-                        ) : null}
-                      </div>
-                    </TabsContent>
-
-                    <TabsContent value="port-forwarding" forceMount className="absolute inset-0 mt-0 data-[state=inactive]:hidden">
-                      {rightSidebar.mounted.has('port-forwarding') ? (
-                        <ErrorBoundary label={t('app.portForwarding')}>
-                          <PortForwardingPanel
-                            connectionId={activeConnection?.connectionId ?? null}
-                            connectionNames={connectionNames}
-                          />
-                        </ErrorBoundary>
-                      ) : null}
-                    </TabsContent>
-                  </div>
+                  </TabsContent>
+                  <TabsContent value="dashboards" forceMount className="flex-1 min-h-0 mt-0 data-[state=inactive]:hidden"><DashboardSidebar /></TabsContent>
                 </Tabs>
               </ResizablePanel>
+
+              <ResizableHandle />
             </>
           )}
+
+          <ResizablePanel id="workspace" defaultSize={100 - leftSidebarSize}>
+            <ResizablePanelGroup id="terminal-layout" direction="horizontal" onLayout={handleToolsLayout}>
+              {/* Main Content - Grid Renderer replaces ConnectionTabs + single terminal */}
+              <ResizablePanel
+                id="main-content"
+                defaultSize={showRightSidebar ? 100 - rightSizeInGroup : 100}
+                minSize={mainMinSize}
+              >
+                <div className="relative h-full flex flex-col">
+                  <div className="flex min-h-0 flex-1 flex-col">
+                    {showWelcomeInMainArea ? (
+                      <WelcomeScreen
+                        onNewConnection={handleNewTab}
+                        onNewLocalTerminal={() => openLocalTerminal()}
+                        onOpenSettings={handleOpenSettings}
+                      />
+                    ) : (
+                      <ResizablePanelGroup direction="vertical" className="flex-1" onLayout={handleVerticalLayout}>
+                        {/* Terminal Grid Panel */}
+                        <ResizablePanel id="terminal-grid" order={1} defaultSize={layout.bottomPanelVisible ? 70 : 100} minSize={30}>
+                          <TerminalCallbacksProvider value={{
+                            onDuplicateTab: handleDuplicateTab,
+                            onNewTab: handleNewTab,
+                            onNewLocalTerminal: openLocalTerminal,
+                            onReconnectTab: handleReconnect,
+                            closeTabShortcut: shortcutBindings.closeSession,
+                            onWorkingDirectoryChange: handleWorkingDirectoryChange,
+                            onCloseTab: handleCloseTab,
+                            onShellExit: handleShellExit,
+                            onCloseAllTabs: handleCloseAllTabs,
+                            onCloseTabs: handleCloseTabs,
+                            onDetachTab: handleDetachTab,
+                            failedPendingTabIds,
+                          }}>
+                            <ErrorBoundary label={t('app.terminal')}>
+                              <GridRenderer node={state.gridLayout} path={[]} />
+                            </ErrorBoundary>
+                          </TerminalCallbacksProvider>
+                        </ResizablePanel>
+
+                        {layout.bottomPanelVisible && !hideExtraPanels && activeConnection && (
+                          <>
+                            <ResizableHandle />
+
+                            {/* File Browser Panel - uses activeConnection from context */}
+                            <ResizablePanel
+                              id="file-browser"
+                              order={2}
+                              defaultSize={layout.bottomPanelSize}
+                              minSize={20}
+                              maxSize={50}
+                            >
+                              <ErrorBoundary label={t('app.fileBrowser')}>
+                                <IntegratedFileBrowser
+                                connectionId={activeConnection.connectionId}
+                                host={activeConnection.host}
+                                isConnected={activeConnection.status === 'connected'}
+                                terminalWorkingDirectory={terminalWorkingDirectories[activeConnection.connectionId]}
+                                onClose={() => {}}
+                                onOpenInLogMonitor={handleOpenInLogMonitor}
+                                onOpenInEditor={handleOpenInEditor}
+                              />
+                              </ErrorBoundary>
+                            </ResizablePanel>
+                          </>
+                        )}
+                      </ResizablePanelGroup>
+                    )}
+                  </div>
+                </div>
+              </ResizablePanel>
+
+              {showRightSidebar && (
+                <>
+                  <ResizableHandle />
+
+                  {/* Right Sidebar - Monitor/Logs using activeConnection from context */}
+                  <ResizablePanel
+                    id="right-sidebar"
+                    panelRef={rightSidebarRef}
+                    groupResizeBehavior="preserve-pixel-size"
+                    defaultSize={rightSizeInGroup}
+                    minSize={rightSidebarMinSize / workspaceFraction}
+                  >
+                    <Tabs value={rightSidebar.active} onValueChange={rightSidebar.select} className="h-full min-w-0 flex flex-col bg-sidebar">
+                      <TabsList className="flex w-auto shrink-0 justify-start overflow-x-auto mx-2 mt-2">
+                        <TabsTrigger value="monitor" className="text-xs px-2">{t('app.monitor')}</TabsTrigger>
+                        <TabsTrigger value="logs" className="text-xs px-2">{t('app.logs')}</TabsTrigger>
+                        <TabsTrigger value="commands" className="text-xs px-2">{t('app.quickCommands')}</TabsTrigger>
+                        <TabsTrigger value="port-forwarding" className="text-xs px-2" title={t('portForwarding.title')}>{t('app.portForwarding')}</TabsTrigger>
+                      </TabsList>
+
+                      <div className="flex-1 mt-0 overflow-hidden relative">
+                        <TabsContent value="monitor" forceMount className="absolute inset-0 mt-0 p-2 data-[state=inactive]:hidden">
+                          <div ref={attachMonitorHost} className="h-full overflow-hidden" />
+                        </TabsContent>
+
+                        <TabsContent value="logs" forceMount className="absolute inset-0 mt-0 p-2 data-[state=inactive]:hidden">
+                          {activeConnection && rightSidebar.mounted.has('logs') ? (
+                            <ErrorBoundary label={t('app.logMonitor')}>
+                              <LogMonitor
+                                connectionId={activeConnection.connectionId}
+                                externalLogPath={externalLogPath}
+                                externalLogPathKey={externalLogPathKey}
+                                active={rightSidebar.active === 'logs'}
+                                connectionStatus={activeConnection.status}
+                              />
+                            </ErrorBoundary>
+                          ) : null}
+                        </TabsContent>
+
+                        <TabsContent value="commands" forceMount className="absolute inset-0 mt-0 p-2 data-[state=inactive]:hidden">
+                          <div className="h-full overflow-hidden">
+                            {rightSidebar.mounted.has('commands') ? (
+                              <ErrorBoundary label={t('app.quickCommands')}>
+                                <QuickCommandsPanel activeTerminalId={activeTerminalId} />
+                              </ErrorBoundary>
+                            ) : null}
+                          </div>
+                        </TabsContent>
+
+                        <TabsContent value="port-forwarding" forceMount className="absolute inset-0 mt-0 p-2 data-[state=inactive]:hidden">
+                          {rightSidebar.mounted.has('port-forwarding') ? (
+                            <ErrorBoundary label={t('portForwarding.title')}>
+                              <PortForwardingPanel
+                                connectionId={activeSshTab?.connectionStatus === 'connected' ? activeSshTab.id : null}
+                                savedConnectionId={activeSshTab?.originalConnectionId ?? activeSshTab?.id ?? null}
+                                connectionNames={connectionNames}
+                                onActivateSession={id => {
+                                  const detached = detachedSessions.find(session => session.connectionId === id);
+                                  if (detached) void handleReattachSession(detached);
+                                  else handleTabSelect(id);
+                                }}
+                              />
+                            </ErrorBoundary>
+                          ) : null}
+                        </TabsContent>
+                      </div>
+                    </Tabs>
+                  </ResizablePanel>
+                </>
+              )}
+            </ResizablePanelGroup>
+          </ResizablePanel>
         </ResizablePanelGroup>
       </div>
 
+      <SessionMonitors
+        host={monitorHost}
+        tabs={allTabs}
+        visibleConnectionId={showRightSidebar && rightSidebar.active === 'monitor' ? activeConnection?.connectionId : undefined}
+        onColumnsChange={handleMonitorColumnsChange}
+      />
       <StatusBar activeConnection={statusBarConnection} />
 
       {/* Modals */}
       <HostKeyChangedDialog />
       <SshKeyUnlockDialog />
+      <SshAuthPromptDialog />
+      {webConfirmation}
       <ConnectionDialog
+        onWebSaved={rememberWebAddress}
+        onOpenWeb={openWeb}
+        editingWebConnection={editingWebConnection}
         open={connectionDialogOpen}
         onOpenChange={(open) => {
           setConnectionDialogOpen(open);
           if (!open) {
+            setPendingConnectionId(null);
+            setPendingReconnectTabId(null);
             setConnectionInitialFolder(undefined);
             setEditingConnection(null);
+            setEditingWebConnection(null);
             setConnectionSaveTrigger(t => t + 1);
           }
         }}
         onConnect={handleConnectionDialogConnect}
         onSave={handleSaveConnection}
         editingConnection={editingConnection}
+        pendingLogin={!!editingConnection?.id && pendingConnectionId === editingConnection.id}
         initialFolder={connectionInitialFolder}
       />
 
       <SettingsModal
         open={settingsModalOpen}
+        showLocalShell={showLocalShellSettings}
         onOpenChange={setSettingsModalOpen}
         onCheckForUpdates={() => setUpdateCheckSignal((current) => current + 1)}
       />
@@ -2474,9 +2733,11 @@ export default function App() {
     <ErrorBoundary label="R-Shell">
       <LayoutProvider>
         <TerminalGroupProvider>
-          <EditorTabsProvider>
-            <AppContent />
-          </EditorTabsProvider>
+          <DashboardProvider>
+            <EditorTabsProvider>
+              <AppContent />
+            </EditorTabsProvider>
+          </DashboardProvider>
         </TerminalGroupProvider>
       </LayoutProvider>
     </ErrorBoundary>
